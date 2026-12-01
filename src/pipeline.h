@@ -16,6 +16,8 @@ struct GenerateRequest
     bool has_negative_prompt = false;
     float guidance_scale = 1.f;
     std::string output;
+    std::string output_format = "png";
+    std::vector<std::vector<uint8_t>>* output_encoded = nullptr;
     std::string rng_mat_path;
     std::string dump_prefix;
     int width = 0;

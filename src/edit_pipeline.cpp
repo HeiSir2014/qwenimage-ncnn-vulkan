@@ -583,12 +583,26 @@ bool QwenImageEditPipeline::generate(const EditRequest& request, EditTimings* ti
                 break;
             }
             vae_decoder_ms += elapsed_ms(decode_begin);
-            const std::string output_path = make_batch_output_path(request.output, b, request.batch);
-            if (!save_rgba_float_png(output_path, image))
+            if (request.output_encoded)
             {
-                fprintf(stderr, "failed to save output %s\n", output_path.c_str());
-                vae_decode_ok = false;
-                break;
+                std::vector<uint8_t> encoded;
+                if (!encode_rgba_float_to_memory(image, request.output_format, encoded))
+                {
+                    fprintf(stderr, "failed to encode edit output %d to memory\n", b);
+                    vae_decode_ok = false;
+                    break;
+                }
+                request.output_encoded->push_back(std::move(encoded));
+            }
+            else if (!request.output.empty())
+            {
+                const std::string output_path = make_batch_output_path(request.output, b, request.batch);
+                if (!save_rgba_float_png(output_path, image))
+                {
+                    fprintf(stderr, "failed to save output %s\n", output_path.c_str());
+                    vae_decode_ok = false;
+                    break;
+                }
             }
             if (request.batch > 1)
                 fprintf(stderr, "vae of image %d/%d done\n", b + 1, request.batch);

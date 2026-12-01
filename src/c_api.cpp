@@ -227,8 +227,7 @@ QI_API int32_t qi_engine_generate(
            : (std::strcmp(req->output_format, "webp") == 0 ? "webp" : "png"))
         : "png";
 
-    TempDirGuard job_guard{make_job_dir()};
-    const std::string out_path = (job_guard.dir / ("out." + ext)).string();
+    TempDirGuard job_guard;
 
     uint64_t seed = req->seed;
     if (seed == 0)
@@ -242,7 +241,7 @@ QI_API int32_t qi_engine_generate(
     const int height = req->height > 0 ? req->height : 1024;
     const int batch = req->batch > 0 ? req->batch : 1;
 
-    // Collect reference images (file paths + in-memory buffers)
+    // Collect reference images (file paths + in-memory buffers; temp dir created ONLY if inline ref buffers exist)
     std::vector<std::string> ref_paths;
     if (req->ref_images && req->ref_image_count > 0)
     {
@@ -259,6 +258,8 @@ QI_API int32_t qi_engine_generate(
             const auto& bv = req->ref_image_buffers[i];
             if (!bv.data || bv.size == 0)
                 continue;
+            if (job_guard.dir.empty())
+                job_guard.dir = make_job_dir();
             const std::string ref_ext = sniff_ext(bv.data, bv.size);
             const std::string p = (job_guard.dir / ("ref_" + std::to_string(i) + "." + ref_ext)).string();
             std::ofstream ofs(p, std::ios::binary);
@@ -267,6 +268,9 @@ QI_API int32_t qi_engine_generate(
             ref_paths.push_back(p);
         }
     }
+
+    std::vector<std::vector<uint8_t>> encoded_images;
+    encoded_images.reserve(static_cast<size_t>(batch));
 
     const bool is_edit = !ref_paths.empty();
     if (is_edit)
@@ -294,12 +298,15 @@ QI_API int32_t qi_engine_generate(
                 height,
                 steps,
                 static_cast<unsigned long long>(seed),
-                out_path,
+                "",
                 ereq,
                 &prep_err))
         {
             return fail(-4, prep_err.empty() ? "failed to prepare edit request" : prep_err);
         }
+        ereq.output.clear();
+        ereq.output_format = ext;
+        ereq.output_encoded = &encoded_images;
         ereq.steps_explicit = req->steps > 0;
         ereq.guidance_scale = guidance_scale;
         ereq.batch = batch;
@@ -339,7 +346,9 @@ QI_API int32_t qi_engine_generate(
             greq.has_negative_prompt = true;
         }
         greq.guidance_scale = req->guidance_scale > 0.f ? req->guidance_scale : 1.f;
-        greq.output = out_path;
+        greq.output.clear();
+        greq.output_format = ext;
+        greq.output_encoded = &encoded_images;
         greq.width = width;
         greq.height = height;
         greq.steps = req->steps > 0 ? req->steps : (is_turbo_model_dir(engine->model_dir) ? 8 : 40);
@@ -369,22 +378,15 @@ QI_API int32_t qi_engine_generate(
         out_result->timings.total_ms = gt.total_ms;
     }
 
-    // Read generated images back into heap buffers owned by qi_generate_result_t
-    auto* items = static_cast<qi_image_item_t*>(std::calloc(static_cast<size_t>(batch), sizeof(qi_image_item_t)));
+    // Move in-memory encoded image bytes directly into qi_generate_result_t (ZERO temp files!)
+    const int count = static_cast<int>(encoded_images.size());
+    auto* items = static_cast<qi_image_item_t*>(std::calloc(static_cast<size_t>(count > 0 ? count : 1), sizeof(qi_image_item_t)));
     if (!items)
         return fail(-6, "out of memory allocating result items");
 
-    for (int i = 0; i < batch; i++)
+    for (int i = 0; i < count; i++)
     {
-        const std::string p = (batch == 1) ? out_path : make_batch_output_path(out_path, i, batch);
-        std::vector<uint8_t> bytes;
-        if (!read_file_bytes(p, bytes))
-        {
-            out_result->images = items;
-            out_result->image_count = i;
-            qi_result_free(out_result);
-            return fail(-7, "failed to read generated image: " + p);
-        }
+        const auto& bytes = encoded_images[static_cast<size_t>(i)];
         uint8_t* buf = static_cast<uint8_t*>(std::malloc(bytes.size()));
         if (!buf)
         {
@@ -403,7 +405,7 @@ QI_API int32_t qi_engine_generate(
 
     out_result->status_code = 0;
     out_result->images = items;
-    out_result->image_count = batch;
+    out_result->image_count = count;
     return 0;
 }
 

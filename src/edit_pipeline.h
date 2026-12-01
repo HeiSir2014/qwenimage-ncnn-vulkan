@@ -33,6 +33,8 @@ struct EditRequest
     std::vector<EditPreparedImage> prepared_images;
 
     std::string output;
+    std::string output_format = "png";
+    std::vector<std::vector<uint8_t>>* output_encoded = nullptr;
     std::string negative_prompt;
     bool has_negative_prompt = false;
     float guidance_scale = 1.f;

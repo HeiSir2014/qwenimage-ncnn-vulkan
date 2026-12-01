@@ -373,4 +373,121 @@ bool save_rgba_float_png(const std::string& path, ncnn::Mat& image)
     return save_png(path, width, height, 4, pixels.data());
 }
 
+namespace {
+
+void png_vec_write_cb(png_structp png_ptr, png_bytep data, png_size_t length)
+{
+    auto* out = static_cast<std::vector<uint8_t>*>(png_get_io_ptr(png_ptr));
+    out->insert(out->end(), data, data + length);
+}
+
+void png_vec_flush_cb(png_structp) {}
+
+bool encode_png_memory(int width, int height, int channels, const unsigned char* pixels, std::vector<uint8_t>& out)
+{
+    out.clear();
+    png_structp png_ptr = png_create_write_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
+    if (!png_ptr)
+        return false;
+    png_infop info_ptr = png_create_info_struct(png_ptr);
+    if (!info_ptr)
+    {
+        png_destroy_write_struct(&png_ptr, nullptr);
+        return false;
+    }
+    if (setjmp(png_jmpbuf(png_ptr)))
+    {
+        png_destroy_write_struct(&png_ptr, &info_ptr);
+        out.clear();
+        return false;
+    }
+    png_set_write_fn(png_ptr, &out, png_vec_write_cb, png_vec_flush_cb);
+    png_set_IHDR(png_ptr, info_ptr, width, height, 8,
+                 channels == 4 ? PNG_COLOR_TYPE_RGBA : PNG_COLOR_TYPE_RGB,
+                 PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_BASE, PNG_FILTER_TYPE_BASE);
+    png_write_info(png_ptr, info_ptr);
+    std::vector<png_bytep> row_ptrs((size_t)height);
+    for (int y = 0; y < height; y++)
+        row_ptrs[(size_t)y] = const_cast<png_bytep>(pixels + (size_t)y * width * channels);
+    png_write_image(png_ptr, row_ptrs.data());
+    png_write_end(png_ptr, nullptr);
+    png_destroy_write_struct(&png_ptr, &info_ptr);
+    return !out.empty();
+}
+
+bool encode_jpeg_memory(int width, int height, const unsigned char* rgb, std::vector<uint8_t>& out)
+{
+    out.clear();
+    jpeg_compress_struct cinfo;
+    jpeg_error_mgr jerr;
+    cinfo.err = jpeg_std_error(&jerr);
+    jpeg_create_compress(&cinfo);
+    unsigned char* mem = nullptr;
+    unsigned long mem_size = 0;
+    jpeg_mem_dest(&cinfo, &mem, &mem_size);
+    cinfo.image_width = (JDIMENSION)width;
+    cinfo.image_height = (JDIMENSION)height;
+    cinfo.input_components = 3;
+    cinfo.in_color_space = JCS_RGB;
+    jpeg_set_defaults(&cinfo);
+    jpeg_set_quality(&cinfo, 95, TRUE);
+    jpeg_start_compress(&cinfo, TRUE);
+    while (cinfo.next_scanline < cinfo.image_height)
+    {
+        JSAMPROW row = const_cast<JSAMPROW>(rgb + (size_t)cinfo.next_scanline * width * 3);
+        jpeg_write_scanlines(&cinfo, &row, 1);
+    }
+    jpeg_finish_compress(&cinfo);
+    jpeg_destroy_compress(&cinfo);
+    if (mem && mem_size > 0)
+    {
+        out.assign(mem, mem + mem_size);
+        std::free(mem);
+        return true;
+    }
+    if (mem) std::free(mem);
+    return false;
+}
+
+} // namespace
+
+bool encode_rgba_float_to_memory(ncnn::Mat& image, const std::string& format, std::vector<uint8_t>& out)
+{
+    if (image.empty() || image.dims != 3 || image.c != 4 || image.elempack != 1 || image.elembits() != 32)
+        return false;
+    const int width = image.w;
+    const int height = image.h;
+    const std::string ext = lowercase_path(format);
+    const bool jpeg = ext == "jpg" || ext == "jpeg";
+    const int channels = jpeg ? 3 : 4;
+    std::vector<unsigned char> pixels((size_t)width * height * channels);
+
+    const float mean[4] = {-128.f / 127.5f, -128.f / 127.5f, -128.f / 127.5f, -128.f / 127.5f};
+    const float norm[4] = {127.5f, 127.5f, 127.5f, 127.5f};
+    image.substract_mean_normalize(mean, norm);
+    if (jpeg)
+        image.channel_range(0, 3).to_pixels(pixels.data(), ncnn::Mat::PIXEL_RGB);
+    else
+        image.to_pixels(pixels.data(), ncnn::Mat::PIXEL_RGBA);
+
+    if (jpeg)
+        return encode_jpeg_memory(width, height, pixels.data(), out);
+
+    if (ext == "webp")
+    {
+        uint8_t* webp_buf = nullptr;
+        const size_t webp_size = WebPEncodeLosslessRGBA(pixels.data(), width, height, width * 4, &webp_buf);
+        if (!webp_buf || webp_size == 0)
+        {
+            if (webp_buf) WebPFree(webp_buf);
+            return false;
+        }
+        out.assign(webp_buf, webp_buf + webp_size);
+        WebPFree(webp_buf);
+        return true;
+    }
+
+    return encode_png_memory(width, height, 4, pixels.data(), out);
+}
+
 } // namespace qwenimage

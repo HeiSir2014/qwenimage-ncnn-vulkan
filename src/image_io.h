@@ -31,4 +31,5 @@ bool save_float_png(const std::string& path, const std::vector<float>& image, in
 std::string make_batch_output_path(const std::string& path, int b, int batch);
 
 bool save_rgba_float_png(const std::string& path, ncnn::Mat& image);
+bool encode_rgba_float_to_memory(ncnn::Mat& image, const std::string& format, std::vector<uint8_t>& out);
 } // namespace qwenimage

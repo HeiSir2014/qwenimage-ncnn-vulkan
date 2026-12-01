@@ -140,7 +140,7 @@ bool QwenImagePipeline::generate(const GenerateRequest& request, GenerateTimings
         return false;
     const int image_tokens = (int)image_token_count;
 
-    if (request.batch > 1)
+    if (request.batch > 1 && !request.output.empty())
     {
         const std::string first = make_batch_output_path(request.output, 0, request.batch);
         const std::string second = make_batch_output_path(request.output, 1, request.batch);
@@ -463,7 +463,18 @@ bool QwenImagePipeline::generate(const GenerateRequest& request, GenerateTimings
                 : request.dump_prefix + (request.batch > 1 ? "-" + std::to_string(b) : "");
             if (!dump_prefix.empty())
                 write_f32(dump_prefix + ".image.f32", image);
-            if (!request.output.empty())
+            if (request.output_encoded)
+            {
+                std::vector<uint8_t> encoded;
+                if (!encode_rgba_float_to_memory(image, request.output_format, encoded))
+                {
+                    fprintf(stderr, "failed to encode output image %d to memory\n", b);
+                    vae_ok = false;
+                    break;
+                }
+                request.output_encoded->push_back(std::move(encoded));
+            }
+            else if (!request.output.empty())
             {
                 const std::string output_path = make_batch_output_path(request.output, b, request.batch);
                 if (!save_rgba_float_png(output_path, image))
