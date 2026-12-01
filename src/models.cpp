@@ -411,10 +411,13 @@ QwenModelSet::~QwenModelSet()
 
 bool QwenModelSet::load_text_encoder(const ModelPaths& paths, const RuntimeConfig& config, bool edit_mode)
 {
-    unload_text_encoder();
     const ModelFiles& text_files = edit_mode
         && valid_file_pair(paths.text_encoder_edit)
         ? paths.text_encoder_edit : paths.text_encoder;
+    if (config.keep_resident && text_encoder && cached_text_bin_ == text_files.bin)
+        return true;
+
+    unload_text_encoder();
     text_encoder.reset(new ncnn::Net());
     if (!load_net(*text_encoder, text_files, config, ModelStage::TextEncoder))
     {
@@ -424,11 +427,14 @@ bool QwenModelSet::load_text_encoder(const ModelPaths& paths, const RuntimeConfi
 #if NCNN_VULKAN
     set_stage_vkallocators(*text_encoder, text_encoder_blob_vkallocator, text_encoder_staging_vkallocator);
 #endif
+    cached_text_bin_ = text_files.bin;
     return true;
 }
 
 bool QwenModelSet::load_vision_encoder(const ModelPaths& paths, const RuntimeConfig& config)
 {
+    if (config.keep_resident && vision_encoder)
+        return true;
     unload_vision_encoder();
     vision_encoder.reset(new ncnn::Net());
     if (!load_net(*vision_encoder, paths.vision_encoder, config,
@@ -445,6 +451,8 @@ bool QwenModelSet::load_vision_encoder(const ModelPaths& paths, const RuntimeCon
 
 bool QwenModelSet::load_vae_encoder(const ModelPaths& paths, const RuntimeConfig& config)
 {
+    if (config.keep_resident && vae_encoder)
+        return true;
     unload_vae_encoder();
     vae_encoder.reset(new ncnn::Net());
     if (!load_net(*vae_encoder, paths.vae_encoder, config,
@@ -458,6 +466,8 @@ bool QwenModelSet::load_vae_encoder(const ModelPaths& paths, const RuntimeConfig
 
 bool QwenModelSet::load_vae_decoder(const ModelPaths& paths, const RuntimeConfig& config)
 {
+    if (config.keep_resident && vae_decoder)
+        return true;
     unload_vae_decoder();
     vae_decoder.reset(new ncnn::Net());
     if (!load_net(*vae_decoder, paths.vae_decoder, config,
@@ -471,6 +481,13 @@ bool QwenModelSet::load_vae_decoder(const ModelPaths& paths, const RuntimeConfig
 
 bool QwenModelSet::load_transformer(const ModelPaths& paths, const RuntimeConfig& config, const std::string& lora_path, float lora_scale, const std::string& controlnet_path, float control_scale)
 {
+    const std::string key = paths.transformer_blocks.bin + "|" + lora_path + "|" + std::to_string(lora_scale)
+        + "|" + controlnet_path + "|" + std::to_string(control_scale)
+        + "|" + (config.use_weights_in_host_memory ? "1" : "0");
+    if (config.keep_resident && transformer_blocks && transformer_input && transformer_output
+        && cached_transformer_key_ == key)
+        return true;
+
     unload_transformer();
     if (!lora_path.empty())
     {
@@ -548,12 +565,14 @@ bool QwenModelSet::load_transformer(const ModelPaths& paths, const RuntimeConfig
     if (transformer_controlnet)
         set_stage_vkallocators(*transformer_controlnet, transformer_blob_vkallocator, transformer_staging_vkallocator);
 #endif
+    cached_transformer_key_ = key;
     return true;
 }
 
 void QwenModelSet::unload_text_encoder()
 {
     text_encoder.reset();
+    cached_text_bin_.clear();
 #if NCNN_VULKAN
     text_encoder_blob_vkallocator.reset();
     text_encoder_staging_vkallocator.reset();
@@ -582,6 +601,7 @@ void QwenModelSet::unload_vae_decoder()
 void QwenModelSet::unload_transformer()
 {
     // release the large block graph before the small input/output graphs
+    cached_transformer_key_.clear();
     transformer_controlnet.reset();
     transformer_blocks.reset();
     transformer_input.reset();
@@ -611,5 +631,14 @@ void QwenModelSet::unload_all()
     unload_vae_encoder();
     unload_vae_decoder();
     unload_transformer();
+}
+
+bool QwenModelSet::has_loaded_models() const
+{
+    return static_cast<bool>(text_encoder)
+        || static_cast<bool>(vision_encoder)
+        || static_cast<bool>(vae_encoder)
+        || static_cast<bool>(vae_decoder)
+        || static_cast<bool>(transformer_blocks);
 }
 }

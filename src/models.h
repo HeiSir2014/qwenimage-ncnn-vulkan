@@ -61,9 +61,13 @@ struct QwenModelSet
     void unload_transformer();
     void clear_transformer_workspace() const;
     void unload_all();
+    bool has_loaded_models() const;
+
+private:
+    std::string cached_text_bin_;
+    std::string cached_transformer_key_;
 
 #if NCNN_VULKAN
-private:
     std::unique_ptr<ncnn::VkBlobAllocator> text_encoder_blob_vkallocator;
     std::unique_ptr<ncnn::VkStagingAllocator> text_encoder_staging_vkallocator;
     std::unique_ptr<ncnn::VkBlobAllocator> vision_encoder_blob_vkallocator;

@@ -128,9 +128,13 @@ bool QwenImagePipeline::generate(const GenerateRequest& request, GenerateTimings
     }
     const int latent_width = width / 16;
     const int latent_height = height / 16;
-    models_.unload_all();
-    if (!initialize_memory_budget(config_))
-        return false;
+    if (!config_.keep_resident)
+        models_.unload_all();
+    if (!models_.has_loaded_models())
+    {
+        if (!initialize_memory_budget(config_))
+            return false;
+    }
     const uint64_t image_token_count = (uint64_t)latent_width * latent_height;
     if (image_token_count > INT_MAX)
         return false;
@@ -215,7 +219,8 @@ bool QwenImagePipeline::generate(const GenerateRequest& request, GenerateTimings
     bool text_ok = encode_prompt(positive_ids, text_embeds, valid_output_tokens);
     if (text_ok && do_true_cfg)
         text_ok = encode_prompt(negative_ids, negative_text_embeds, negative_valid_output_tokens);
-    models_.unload_text_encoder();
+    if (!config_.keep_resident)
+        models_.unload_text_encoder();
     if (!text_ok)
     {
         fprintf(stderr, "pipeline text encoding failed\n");
@@ -309,7 +314,10 @@ bool QwenImagePipeline::generate(const GenerateRequest& request, GenerateTimings
         if (steps != models_.transformer_lora->required_steps())
         {
             fprintf(stderr, "PDD LoRA requires exactly %d steps\n", models_.transformer_lora->required_steps());
-            models_.unload_transformer();
+            if (config_.keep_resident)
+        models_.clear_transformer_workspace();
+    else
+        models_.unload_transformer();
             return false;
         }
         sigmas.resize(steps + 1);
@@ -421,7 +429,10 @@ bool QwenImagePipeline::generate(const GenerateRequest& request, GenerateTimings
             }
         }
     }
-    models_.unload_transformer();
+    if (config_.keep_resident)
+        models_.clear_transformer_workspace();
+    else
+        models_.unload_transformer();
     if (!transformer_ok)
         return false;
     if (timings) timings->transformer_ms = ms_since(transformer_begin);
@@ -468,7 +479,8 @@ bool QwenImagePipeline::generate(const GenerateRequest& request, GenerateTimings
                 fprintf(stderr, "vae done\n");
         }
     }
-    models_.unload_vae_decoder();
+    if (!config_.keep_resident)
+        models_.unload_vae_decoder();
     if (!vae_ok)
         return false;
     if (timings) timings->vae_decoder_ms = vae_decoder_ms;

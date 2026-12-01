@@ -142,6 +142,7 @@ QI_API qi_engine_t* qi_engine_create(const qi_engine_config_t* cfg, char* err_bu
 
     RuntimeConfig rc;
     rc.low_vram = cfg->low_vram;
+    rc.keep_resident = cfg->keep_resident != 0;
     if (cfg->num_threads > 0)
         rc.num_threads = cfg->num_threads;
 
@@ -183,6 +184,21 @@ QI_API void qi_engine_destroy(qi_engine_t* engine)
         return;
     delete engine;
     release_gpu();
+}
+
+QI_API void qi_engine_unload(qi_engine_t* engine)
+{
+    if (!engine)
+        return;
+    engine->t2i_pipeline.unload();
+    engine->edit_pipeline.unload();
+}
+
+QI_API int32_t qi_engine_is_loaded(qi_engine_t* engine)
+{
+    if (!engine)
+        return 0;
+    return (engine->t2i_pipeline.has_loaded_models() || engine->edit_pipeline.has_loaded_models()) ? 1 : 0;
 }
 
 QI_API int32_t qi_engine_generate(
@@ -257,6 +273,9 @@ QI_API int32_t qi_engine_generate(
     {
         if (!engine->edit_ready)
             return fail(-3, "edit pipeline is not available for this model directory");
+        // Avoid holding duplicate transformers across T2I and Edit pipelines
+        if (engine->t2i_pipeline.has_loaded_models())
+            engine->t2i_pipeline.unload();
 
         EditRequest ereq;
         std::string prep_err;
@@ -308,6 +327,8 @@ QI_API int32_t qi_engine_generate(
     }
     else
     {
+        if (engine->edit_pipeline.has_loaded_models())
+            engine->edit_pipeline.unload();
         GenerateRequest greq;
         greq.prompt = req->prompt;
         if (req->negative_prompt && *req->negative_prompt)

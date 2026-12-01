@@ -162,9 +162,13 @@ bool QwenImageEditPipeline::generate(const EditRequest& request, EditTimings* ti
         return false;
     }
 
-    models_.unload_all();
-    if (!initialize_memory_budget(config_))
-        return false;
+    if (!config_.keep_resident)
+        models_.unload_all();
+    if (!models_.has_loaded_models())
+    {
+        if (!initialize_memory_budget(config_))
+            return false;
+    }
     const uint64_t target_token_count = (uint64_t)(request.width / 16) * (request.height / 16);
     if (target_token_count > INT_MAX)
         return false;
@@ -331,7 +335,8 @@ bool QwenImageEditPipeline::generate(const EditRequest& request, EditTimings* ti
         QwenVisionEncoder vision(*models_.vision_encoder, config_);
         vision_ok = vision.encode(patch, position, vision_cos, vision_sin, request.vision_patch_tokens, vision_features);
     }
-    models_.unload_vision_encoder();
+    if (!config_.keep_resident)
+        models_.unload_vision_encoder();
     if (!vision_ok)
     {
         fprintf(stderr, "edit vision encoder failed\n");
@@ -367,7 +372,9 @@ bool QwenImageEditPipeline::generate(const EditRequest& request, EditTimings* ti
         if (text_ok && do_true_cfg)
             text_ok = text_encoder.encode_edit(negative_ids, negative_text_cos, negative_text_sin, negative_text_attention, negative_image_embeds, negative_image_mask, negative_deepstack, negative_full_text);
     }
-    models_.unload_text_encoder();
+    // On 16GB cards, keep text_encoder unloaded during 1024x1024 edit so the 2GB KV cache stays in GPU VRAM
+    if (!config_.keep_resident || config_.gpu_memory_budget < (18ULL * 1024 * 1024 * 1024))
+        models_.unload_text_encoder();
     if (!text_ok)
     {
         fprintf(stderr, "edit text encoder failed\n");
@@ -465,7 +472,10 @@ bool QwenImageEditPipeline::generate(const EditRequest& request, EditTimings* ti
         if (steps != models_.transformer_lora->required_steps())
         {
             fprintf(stderr, "PDD LoRA requires exactly %d steps\n", models_.transformer_lora->required_steps());
-            models_.unload_transformer();
+            if (config_.keep_resident)
+        models_.clear_transformer_workspace();
+    else
+        models_.unload_transformer();
             return false;
         }
         sigmas.resize(steps + 1);
@@ -545,7 +555,10 @@ bool QwenImageEditPipeline::generate(const EditRequest& request, EditTimings* ti
                 batch_latents[b] = std::move(target_latents);
         }
     }
-    models_.unload_transformer();
+    if (config_.keep_resident)
+        models_.clear_transformer_workspace();
+    else
+        models_.unload_transformer();
     if (!transformer_ok)
         return false;
     if (timings) timings->transformer_ms = elapsed_ms(transformer_begin);
@@ -583,7 +596,8 @@ bool QwenImageEditPipeline::generate(const EditRequest& request, EditTimings* ti
                 fprintf(stderr, "vae done\n");
         }
     }
-    models_.unload_vae_decoder();
+    if (!config_.keep_resident)
+        models_.unload_vae_decoder();
     if (!vae_decode_ok)
         return false;
     if (timings) timings->vae_decoder_ms = vae_decoder_ms;

@@ -88,6 +88,8 @@ class QwenImageEditPipeline
 public:
     bool load(const std::string& model_dir, RuntimeConfig config, std::string* error = nullptr);
     bool generate(const EditRequest& request, EditTimings* timings = nullptr);
+    void unload() { models_.unload_all(); }
+    bool has_loaded_models() const { return models_.has_loaded_models(); }
 private:
     std::string model_dir_;
     bool turbo_ = false;

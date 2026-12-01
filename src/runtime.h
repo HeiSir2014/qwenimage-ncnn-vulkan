@@ -56,6 +56,7 @@ struct RuntimeConfig
     std::string transformer_lora_path;
     float transformer_lora_scale = 1.f;
 
+    bool keep_resident = false;
     bool verbose = false;
     bool profile = false;
 };

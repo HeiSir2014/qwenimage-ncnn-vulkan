@@ -91,6 +91,8 @@ typedef void (*qi_progress_cb)(int32_t step, int32_t total_steps, void* user_dat
 
 QI_API qi_engine_t* qi_engine_create(const qi_engine_config_t* config, char* err_buf, size_t err_buf_size);
 QI_API void qi_engine_destroy(qi_engine_t* engine);
+QI_API void qi_engine_unload(qi_engine_t* engine);
+QI_API int32_t qi_engine_is_loaded(qi_engine_t* engine);
 
 QI_API int32_t qi_engine_generate(
     qi_engine_t* engine,

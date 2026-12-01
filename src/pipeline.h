@@ -42,6 +42,8 @@ class QwenImagePipeline
 public:
     bool load(const std::string& model_dir, RuntimeConfig config, std::string* error = nullptr);
     bool generate(const GenerateRequest& request, GenerateTimings* timings = nullptr);
+    void unload() { models_.unload_all(); }
+    bool has_loaded_models() const { return models_.has_loaded_models(); }
     const RuntimeConfig& config() const { return config_; }
 private:
     std::string model_dir_;
