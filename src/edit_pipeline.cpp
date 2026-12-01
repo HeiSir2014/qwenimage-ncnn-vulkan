@@ -150,7 +150,7 @@ bool QwenImageEditPipeline::load(const std::string& model_dir, RuntimeConfig con
 
 bool QwenImageEditPipeline::generate(const EditRequest& request, EditTimings* timings)
 {
-    if (!loaded_ || request.output.empty() || request.steps <= 0
+    if (!loaded_ || (request.output.empty() && !request.output_encoded) || request.steps <= 0
         || request.batch <= 0 || request.width <= 0 || request.height <= 0
         || request.width % 32 || request.height % 32
         || request.drop_system_tokens < 0)
@@ -173,7 +173,7 @@ bool QwenImageEditPipeline::generate(const EditRequest& request, EditTimings* ti
     if (target_token_count > INT_MAX)
         return false;
 
-    if (request.batch > 1)
+    if (request.batch > 1 && !request.output.empty())
     {
         const std::string first = make_batch_output_path(request.output, 0, request.batch);
         const std::string second = make_batch_output_path(request.output, 1, request.batch);
@@ -542,7 +542,7 @@ bool QwenImageEditPipeline::generate(const EditRequest& request, EditTimings* ti
                 const float dt = sigmas[z + 1] - sigmas[z];
                 for (size_t i = 0; i < (size_t)target_latents.w * target_latents.h; i++)
                     target_latents[i] += dt * noise[i];
-                if (request.batch > 1)
+                if (request.batch > 1 && !request.output.empty())
                 {
                     fprintf(stderr, "step %d/%d of image %d/%d done\n", z + 1, steps, b + 1, request.batch);
                 }
@@ -604,7 +604,7 @@ bool QwenImageEditPipeline::generate(const EditRequest& request, EditTimings* ti
                     break;
                 }
             }
-            if (request.batch > 1)
+            if (request.batch > 1 && !request.output.empty())
                 fprintf(stderr, "vae of image %d/%d done\n", b + 1, request.batch);
             else
                 fprintf(stderr, "vae done\n");
