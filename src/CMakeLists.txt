@@ -12,8 +12,7 @@ if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE release CACHE STRING "Choose the type of build" FORCE)
 endif()
 
-add_executable(qwenimage-ncnn-vulkan
-    main.cpp
+set(QWENIMAGE_CORE_SOURCES
     image_io.cpp
     runtime.cpp
     dupup3d.cpp
@@ -33,26 +32,34 @@ add_executable(qwenimage-ncnn-vulkan
     edit_input.cpp
 )
 
+add_library(qwenimage_core STATIC ${QWENIMAGE_CORE_SOURCES})
+add_executable(qwenimage-ncnn-vulkan main.cpp)
+add_library(qwenimage_c SHARED c_api.cpp)
+
 include(${CMAKE_CURRENT_SOURCE_DIR}/deps_ncnn.cmake)
 include(${CMAKE_CURRENT_SOURCE_DIR}/deps_codec.cmake)
 
 set(QWENIMAGE_LINK_LIBRARIES ncnn ${DEPS_CODEC_LIBRARIES})
 
-target_include_directories(qwenimage-ncnn-vulkan PRIVATE
+target_include_directories(qwenimage_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/ncnn/src
+    ${CMAKE_BINARY_DIR}/deps-install/include
 )
+target_link_directories(qwenimage_core PUBLIC ${CMAKE_BINARY_DIR}/deps-install/lib)
+target_link_libraries(qwenimage_core PUBLIC ${QWENIMAGE_LINK_LIBRARIES})
+if(TARGET deps-libpng)
+    add_dependencies(qwenimage_core deps-libpng deps-libjpeg-turbo deps-libwebp deps-zlib-ng)
+endif()
 
-# Windows: declare the active code page as UTF-8 for this process so the C runtime
-# decodes the command line (e.g. a Chinese prompt) as UTF-8 instead of the system
-# ANSI code page. The tokenizer expects UTF-8, so without this a non-ASCII prompt
-# is mangled before it ever reaches the model.
 if(MSVC)
     target_sources(qwenimage-ncnn-vulkan PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/app.manifest)
     set_property(TARGET qwenimage-ncnn-vulkan APPEND PROPERTY LINK_OPTIONS "/MANIFEST:EMBED")
 endif()
+target_link_libraries(qwenimage-ncnn-vulkan PRIVATE qwenimage_core)
 
-target_link_libraries(qwenimage-ncnn-vulkan ${QWENIMAGE_LINK_LIBRARIES})
+target_compile_definitions(qwenimage_c PRIVATE QWENIMAGE_C_API_EXPORTS)
+target_link_libraries(qwenimage_c PRIVATE qwenimage_core)
 
 include(GNUInstallDirs)
-install(TARGETS qwenimage-ncnn-vulkan RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(TARGETS qwenimage-ncnn-vulkan qwenimage_c RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
