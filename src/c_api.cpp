@@ -280,14 +280,16 @@ QI_API int32_t qi_engine_generate(
         EditRequest ereq;
         std::string prep_err;
         const bool has_neg = req->negative_prompt && *req->negative_prompt;
+        const float guidance_scale = req->guidance_scale > 0.f ? req->guidance_scale : 1.f;
         const int steps = req->steps > 0 ? req->steps : (is_turbo_model_dir(engine->model_dir) ? 8 : 40);
+        const int condition_resolution = (width > height) ? width : height;
         if (!prepare_native_edit_request(
                 engine->model_dir,
                 ref_paths,
                 req->prompt,
                 has_neg ? req->negative_prompt : "",
-                has_neg,
-                0,
+                guidance_scale > 1.f && has_neg,
+                condition_resolution,
                 width,
                 height,
                 steps,
@@ -299,7 +301,7 @@ QI_API int32_t qi_engine_generate(
             return fail(-4, prep_err.empty() ? "failed to prepare edit request" : prep_err);
         }
         ereq.steps_explicit = req->steps > 0;
-        ereq.guidance_scale = req->guidance_scale > 0.f ? req->guidance_scale : 1.f;
+        ereq.guidance_scale = guidance_scale;
         ereq.batch = batch;
         if (req->lora_path && *req->lora_path)
         {
