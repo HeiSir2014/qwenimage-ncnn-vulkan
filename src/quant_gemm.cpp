@@ -308,8 +308,9 @@ void main()
 }
 )glsl";
 
-// Stage 2: VK_KHR_cooperative_matrix (fp16 16x16x16 -> fp32 acc) Q8_0 GEMM
-// 4 Subgroups (128 threads) per 64x64x32 tile -> 2x2 subgroups, each owning 2x2 (16x16) coopmats
+// Stage 2+: Optimized VK_KHR_cooperative_matrix (fp16 16x16x16 -> fp32 acc) Q8_0 GEMM
+// 8 Subgroups (256 threads) per 128x128x32 tile -> 4x2 subgroups, each owning 2x4 (32x64) = 8 coopmats
+// Padded stride=40 float16_t eliminates 32-bank shared memory conflicts on Ada/Ampere
 static const char k_quant_gemm_q8_coopmat_shader[] = R"glsl(
 #version 450
 #extension GL_KHR_shader_subgroup_basic : require
@@ -331,25 +332,29 @@ layout(push_constant) uniform parameter
     int groups_per_row;
 } p;
 
-shared float16_t A_tile[64 * 32];
-shared float16_t B_tile[64 * 32];
-shared float C_scratch[4 * 256];
+shared float16_t A_tile[128 * 40];
+shared float16_t B_tile[128 * 40];
+shared float C_scratch[8 * 256];
 
 void main()
 {
     const int tid = int(gl_LocalInvocationID.x);
     const int sg_id = tid >> 5;
     const int lane = tid & 31;
-    const int sg_m = sg_id >> 1;
-    const int sg_n = sg_id & 1;
+    const int sg_m = sg_id >> 1; // 0..3 (4 rows of 32 = 128)
+    const int sg_n = sg_id & 1;  // 0..1 (2 cols of 64 = 128)
 
-    const int block_n = int(gl_WorkGroupID.x) * 64;
-    const int block_m = int(gl_WorkGroupID.y) * 64;
+    const int block_n = int(gl_WorkGroupID.x) * 128;
+    const int block_m = int(gl_WorkGroupID.y) * 128;
 
     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc00 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc01 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc02 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc03 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc10 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc11 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc12 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc13 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
 
     const int k_u32_stride = p.K >> 2;
 
@@ -359,30 +364,30 @@ void main()
 
         for (int i = 0; i < 16; i++)
         {
-            const int idx = tid + i * 128;
+            const int idx = tid + i * 256;
             const int row = idx >> 5;
             const int col = idx & 31;
             const int gm = block_m + row;
-            A_tile[idx] = (gm < p.M) ? float16_t(float(buffer_ld1(bottom_blob_data, gm * p.K + k_base + col))) : float16_t(0.0);
+            A_tile[row * 40 + col] = (gm < p.M) ? float16_t(float(buffer_ld1(bottom_blob_data, gm * p.K + k_base + col))) : float16_t(0.0);
         }
 
         for (int i = 0; i < 4; i++)
         {
-            const int idx = tid + i * 128;
+            const int idx = tid + i * 256;
             const int row = idx >> 3;
             const int ucol = idx & 7;
             const int gn = block_n + row;
-            const int c0 = (row << 5) + (ucol << 2);
+            const int c0 = row * 40 + (ucol << 2);
             if (gn < p.N)
             {
                 const int s_idx = gn * p.groups_per_row + g;
                 const vec2 sp = unpackHalf2x16(scales_data[s_idx >> 1]);
-                const float sc = ((s_idx & 1) == 0) ? sp.x : sp.y;
+                const float16_t sc = float16_t(((s_idx & 1) == 0) ? sp.x : sp.y);
                 const int packed = int(qdata_data[gn * k_u32_stride + (g << 3) + ucol]);
-                B_tile[c0 + 0] = float16_t(float(bitfieldExtract(packed, 0, 8)) * sc);
-                B_tile[c0 + 1] = float16_t(float(bitfieldExtract(packed, 8, 8)) * sc);
-                B_tile[c0 + 2] = float16_t(float(bitfieldExtract(packed, 16, 8)) * sc);
-                B_tile[c0 + 3] = float16_t(float(bitfieldExtract(packed, 24, 8)) * sc);
+                B_tile[c0 + 0] = float16_t(bitfieldExtract(packed, 0, 8)) * sc;
+                B_tile[c0 + 1] = float16_t(bitfieldExtract(packed, 8, 8)) * sc;
+                B_tile[c0 + 2] = float16_t(bitfieldExtract(packed, 16, 8)) * sc;
+                B_tile[c0 + 3] = float16_t(bitfieldExtract(packed, 24, 8)) * sc;
             }
             else
             {
@@ -402,16 +407,24 @@ void main()
             coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a1;
             coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b0;
             coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b1;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b2;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b3;
 
-            coopMatLoad(a0, A_tile, (sg_m * 32 + 0)  * 32 + k_off, 32, gl_CooperativeMatrixLayoutRowMajor);
-            coopMatLoad(a1, A_tile, (sg_m * 32 + 16) * 32 + k_off, 32, gl_CooperativeMatrixLayoutRowMajor);
-            coopMatLoad(b0, B_tile, (sg_n * 32 + 0)  * 32 + k_off, 32, gl_CooperativeMatrixLayoutColumnMajor);
-            coopMatLoad(b1, B_tile, (sg_n * 32 + 16) * 32 + k_off, 32, gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(a0, A_tile, (sg_m * 32 + 0)  * 40 + k_off, 40, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(a1, A_tile, (sg_m * 32 + 16) * 40 + k_off, 40, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b0, B_tile, (sg_n * 64 + 0)  * 40 + k_off, 40, gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(b1, B_tile, (sg_n * 64 + 16) * 40 + k_off, 40, gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(b2, B_tile, (sg_n * 64 + 32) * 40 + k_off, 40, gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(b3, B_tile, (sg_n * 64 + 48) * 40 + k_off, 40, gl_CooperativeMatrixLayoutColumnMajor);
 
             acc00 = coopMatMulAdd(a0, b0, acc00);
             acc01 = coopMatMulAdd(a0, b1, acc01);
+            acc02 = coopMatMulAdd(a0, b2, acc02);
+            acc03 = coopMatMulAdd(a0, b3, acc03);
             acc10 = coopMatMulAdd(a1, b0, acc10);
             acc11 = coopMatMulAdd(a1, b1, acc11);
+            acc12 = coopMatMulAdd(a1, b2, acc12);
+            acc13 = coopMatMulAdd(a1, b3, acc13);
         }
 
         barrier();
@@ -419,50 +432,33 @@ void main()
 
     const int sg_base = sg_id * 256;
     const int base_m = block_m + sg_m * 32;
-    const int base_n = block_n + sg_n * 32;
+    const int base_n = block_n + sg_n * 64;
 
-    coopMatStore(acc00, C_scratch, sg_base, 16, gl_CooperativeMatrixLayoutRowMajor);
-    subgroupMemoryBarrierShared();
-    for (int e = 0; e < 8; e++) {
-        const int li = lane + e * 32;
-        const int gm = base_m + (li >> 4);
-        const int gn = base_n + (li & 15);
-        if (gm < p.M && gn < p.N) buffer_st1(top_blob_data, gm * p.N + gn, C_scratch[sg_base + li]);
-    }
-    subgroupMemoryBarrierShared();
+    #define STORE_TILE(ACC, MOFF, NOFF) \
+        coopMatStore(ACC, C_scratch, sg_base, 16, gl_CooperativeMatrixLayoutRowMajor); \
+        subgroupMemoryBarrierShared(); \
+        for (int e = 0; e < 8; e++) { \
+            const int li = lane + e * 32; \
+            const int gm = base_m + (MOFF) + (li >> 4); \
+            const int gn = base_n + (NOFF) + (li & 15); \
+            if (gm < p.M && gn < p.N) buffer_st1(top_blob_data, gm * p.N + gn, C_scratch[sg_base + li]); \
+        } \
+        subgroupMemoryBarrierShared();
 
-    coopMatStore(acc01, C_scratch, sg_base, 16, gl_CooperativeMatrixLayoutRowMajor);
-    subgroupMemoryBarrierShared();
-    for (int e = 0; e < 8; e++) {
-        const int li = lane + e * 32;
-        const int gm = base_m + (li >> 4);
-        const int gn = base_n + 16 + (li & 15);
-        if (gm < p.M && gn < p.N) buffer_st1(top_blob_data, gm * p.N + gn, C_scratch[sg_base + li]);
-    }
-    subgroupMemoryBarrierShared();
-
-    coopMatStore(acc10, C_scratch, sg_base, 16, gl_CooperativeMatrixLayoutRowMajor);
-    subgroupMemoryBarrierShared();
-    for (int e = 0; e < 8; e++) {
-        const int li = lane + e * 32;
-        const int gm = base_m + 16 + (li >> 4);
-        const int gn = base_n + (li & 15);
-        if (gm < p.M && gn < p.N) buffer_st1(top_blob_data, gm * p.N + gn, C_scratch[sg_base + li]);
-    }
-    subgroupMemoryBarrierShared();
-
-    coopMatStore(acc11, C_scratch, sg_base, 16, gl_CooperativeMatrixLayoutRowMajor);
-    subgroupMemoryBarrierShared();
-    for (int e = 0; e < 8; e++) {
-        const int li = lane + e * 32;
-        const int gm = base_m + 16 + (li >> 4);
-        const int gn = base_n + 16 + (li & 15);
-        if (gm < p.M && gn < p.N) buffer_st1(top_blob_data, gm * p.N + gn, C_scratch[sg_base + li]);
-    }
+    STORE_TILE(acc00, 0,  0)
+    STORE_TILE(acc01, 0,  16)
+    STORE_TILE(acc02, 0,  32)
+    STORE_TILE(acc03, 0,  48)
+    STORE_TILE(acc10, 16, 0)
+    STORE_TILE(acc11, 16, 16)
+    STORE_TILE(acc12, 16, 32)
+    STORE_TILE(acc13, 16, 48)
+    #undef STORE_TILE
 }
 )glsl";
 
-// Stage 2: VK_KHR_cooperative_matrix (fp16 16x16x16 -> fp32 acc) Q4_1 GEMM
+// Stage 2+: Optimized VK_KHR_cooperative_matrix (fp16 16x16x16 -> fp32 acc) Q4_1 GEMM
+// 8 Subgroups (256 threads) per 128x128x32 tile -> 4x2 subgroups, 8 coopmats/subgroup, bank-conflict-free stride=40
 static const char k_quant_gemm_q4_1_coopmat_shader[] = R"glsl(
 #version 450
 #extension GL_KHR_shader_subgroup_basic : require
@@ -484,25 +480,29 @@ layout(push_constant) uniform parameter
     int groups_per_row;
 } p;
 
-shared float16_t A_tile[64 * 32];
-shared float16_t B_tile[64 * 32];
-shared float C_scratch[4 * 256];
+shared float16_t A_tile[128 * 40];
+shared float16_t B_tile[128 * 40];
+shared float C_scratch[8 * 256];
 
 void main()
 {
     const int tid = int(gl_LocalInvocationID.x);
     const int sg_id = tid >> 5;
     const int lane = tid & 31;
-    const int sg_m = sg_id >> 1;
-    const int sg_n = sg_id & 1;
+    const int sg_m = sg_id >> 1; // 0..3 (4 rows of 32 = 128)
+    const int sg_n = sg_id & 1;  // 0..1 (2 cols of 64 = 128)
 
-    const int block_n = int(gl_WorkGroupID.x) * 64;
-    const int block_m = int(gl_WorkGroupID.y) * 64;
+    const int block_n = int(gl_WorkGroupID.x) * 128;
+    const int block_m = int(gl_WorkGroupID.y) * 128;
 
     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc00 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc01 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc02 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc03 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc10 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc11 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc12 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc13 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
 
     const int k_u32_stride = p.K >> 3;
 
@@ -512,34 +512,34 @@ void main()
 
         for (int i = 0; i < 16; i++)
         {
-            const int idx = tid + i * 128;
+            const int idx = tid + i * 256;
             const int row = idx >> 5;
             const int col = idx & 31;
             const int gm = block_m + row;
-            A_tile[idx] = (gm < p.M) ? float16_t(float(buffer_ld1(bottom_blob_data, gm * p.K + k_base + col))) : float16_t(0.0);
+            A_tile[row * 40 + col] = (gm < p.M) ? float16_t(float(buffer_ld1(bottom_blob_data, gm * p.K + k_base + col))) : float16_t(0.0);
         }
 
         for (int i = 0; i < 2; i++)
         {
-            const int idx = tid + i * 128;
+            const int idx = tid + i * 256;
             const int row = idx >> 2;
             const int ucol = idx & 3;
             const int gn = block_n + row;
-            const int c0 = (row << 5) + (ucol << 3);
+            const int c0 = row * 40 + (ucol << 3);
             if (gn < p.N)
             {
                 const vec2 sm = unpackHalf2x16(scales_data[gn * p.groups_per_row + g]);
-                const float sc = sm.x;
-                const float mn = sm.y;
+                const float16_t sc = float16_t(sm.x);
+                const float16_t mn = float16_t(sm.y);
                 const uint packed = qdata_data[gn * k_u32_stride + (g << 2) + ucol];
-                B_tile[c0 + 0] = float16_t(float((packed >> 0)  & 0xFu) * sc + mn);
-                B_tile[c0 + 1] = float16_t(float((packed >> 4)  & 0xFu) * sc + mn);
-                B_tile[c0 + 2] = float16_t(float((packed >> 8)  & 0xFu) * sc + mn);
-                B_tile[c0 + 3] = float16_t(float((packed >> 12) & 0xFu) * sc + mn);
-                B_tile[c0 + 4] = float16_t(float((packed >> 16) & 0xFu) * sc + mn);
-                B_tile[c0 + 5] = float16_t(float((packed >> 20) & 0xFu) * sc + mn);
-                B_tile[c0 + 6] = float16_t(float((packed >> 24) & 0xFu) * sc + mn);
-                B_tile[c0 + 7] = float16_t(float((packed >> 28) & 0xFu) * sc + mn);
+                B_tile[c0 + 0] = fma(float16_t((packed >> 0)  & 0xFu), sc, mn);
+                B_tile[c0 + 1] = fma(float16_t((packed >> 4)  & 0xFu), sc, mn);
+                B_tile[c0 + 2] = fma(float16_t((packed >> 8)  & 0xFu), sc, mn);
+                B_tile[c0 + 3] = fma(float16_t((packed >> 12) & 0xFu), sc, mn);
+                B_tile[c0 + 4] = fma(float16_t((packed >> 16) & 0xFu), sc, mn);
+                B_tile[c0 + 5] = fma(float16_t((packed >> 20) & 0xFu), sc, mn);
+                B_tile[c0 + 6] = fma(float16_t((packed >> 24) & 0xFu), sc, mn);
+                B_tile[c0 + 7] = fma(float16_t((packed >> 28) & 0xFu), sc, mn);
             }
             else
             {
@@ -557,16 +557,24 @@ void main()
             coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a1;
             coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b0;
             coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b1;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b2;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b3;
 
-            coopMatLoad(a0, A_tile, (sg_m * 32 + 0)  * 32 + k_off, 32, gl_CooperativeMatrixLayoutRowMajor);
-            coopMatLoad(a1, A_tile, (sg_m * 32 + 16) * 32 + k_off, 32, gl_CooperativeMatrixLayoutRowMajor);
-            coopMatLoad(b0, B_tile, (sg_n * 32 + 0)  * 32 + k_off, 32, gl_CooperativeMatrixLayoutColumnMajor);
-            coopMatLoad(b1, B_tile, (sg_n * 32 + 16) * 32 + k_off, 32, gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(a0, A_tile, (sg_m * 32 + 0)  * 40 + k_off, 40, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(a1, A_tile, (sg_m * 32 + 16) * 40 + k_off, 40, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b0, B_tile, (sg_n * 64 + 0)  * 40 + k_off, 40, gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(b1, B_tile, (sg_n * 64 + 16) * 40 + k_off, 40, gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(b2, B_tile, (sg_n * 64 + 32) * 40 + k_off, 40, gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(b3, B_tile, (sg_n * 64 + 48) * 40 + k_off, 40, gl_CooperativeMatrixLayoutColumnMajor);
 
             acc00 = coopMatMulAdd(a0, b0, acc00);
             acc01 = coopMatMulAdd(a0, b1, acc01);
+            acc02 = coopMatMulAdd(a0, b2, acc02);
+            acc03 = coopMatMulAdd(a0, b3, acc03);
             acc10 = coopMatMulAdd(a1, b0, acc10);
             acc11 = coopMatMulAdd(a1, b1, acc11);
+            acc12 = coopMatMulAdd(a1, b2, acc12);
+            acc13 = coopMatMulAdd(a1, b3, acc13);
         }
 
         barrier();
@@ -574,46 +582,28 @@ void main()
 
     const int sg_base = sg_id * 256;
     const int base_m = block_m + sg_m * 32;
-    const int base_n = block_n + sg_n * 32;
+    const int base_n = block_n + sg_n * 64;
 
-    coopMatStore(acc00, C_scratch, sg_base, 16, gl_CooperativeMatrixLayoutRowMajor);
-    subgroupMemoryBarrierShared();
-    for (int e = 0; e < 8; e++) {
-        const int li = lane + e * 32;
-        const int gm = base_m + (li >> 4);
-        const int gn = base_n + (li & 15);
-        if (gm < p.M && gn < p.N) buffer_st1(top_blob_data, gm * p.N + gn, C_scratch[sg_base + li]);
-    }
-    subgroupMemoryBarrierShared();
+    #define STORE_TILE(ACC, MOFF, NOFF) \
+        coopMatStore(ACC, C_scratch, sg_base, 16, gl_CooperativeMatrixLayoutRowMajor); \
+        subgroupMemoryBarrierShared(); \
+        for (int e = 0; e < 8; e++) { \
+            const int li = lane + e * 32; \
+            const int gm = base_m + (MOFF) + (li >> 4); \
+            const int gn = base_n + (NOFF) + (li & 15); \
+            if (gm < p.M && gn < p.N) buffer_st1(top_blob_data, gm * p.N + gn, C_scratch[sg_base + li]); \
+        } \
+        subgroupMemoryBarrierShared();
 
-    coopMatStore(acc01, C_scratch, sg_base, 16, gl_CooperativeMatrixLayoutRowMajor);
-    subgroupMemoryBarrierShared();
-    for (int e = 0; e < 8; e++) {
-        const int li = lane + e * 32;
-        const int gm = base_m + (li >> 4);
-        const int gn = base_n + 16 + (li & 15);
-        if (gm < p.M && gn < p.N) buffer_st1(top_blob_data, gm * p.N + gn, C_scratch[sg_base + li]);
-    }
-    subgroupMemoryBarrierShared();
-
-    coopMatStore(acc10, C_scratch, sg_base, 16, gl_CooperativeMatrixLayoutRowMajor);
-    subgroupMemoryBarrierShared();
-    for (int e = 0; e < 8; e++) {
-        const int li = lane + e * 32;
-        const int gm = base_m + 16 + (li >> 4);
-        const int gn = base_n + (li & 15);
-        if (gm < p.M && gn < p.N) buffer_st1(top_blob_data, gm * p.N + gn, C_scratch[sg_base + li]);
-    }
-    subgroupMemoryBarrierShared();
-
-    coopMatStore(acc11, C_scratch, sg_base, 16, gl_CooperativeMatrixLayoutRowMajor);
-    subgroupMemoryBarrierShared();
-    for (int e = 0; e < 8; e++) {
-        const int li = lane + e * 32;
-        const int gm = base_m + 16 + (li >> 4);
-        const int gn = base_n + 16 + (li & 15);
-        if (gm < p.M && gn < p.N) buffer_st1(top_blob_data, gm * p.N + gn, C_scratch[sg_base + li]);
-    }
+    STORE_TILE(acc00, 0,  0)
+    STORE_TILE(acc01, 0,  16)
+    STORE_TILE(acc02, 0,  32)
+    STORE_TILE(acc03, 0,  48)
+    STORE_TILE(acc10, 16, 0)
+    STORE_TILE(acc11, 16, 16)
+    STORE_TILE(acc12, 16, 32)
+    STORE_TILE(acc13, 16, 48)
+    #undef STORE_TILE
 }
 )glsl";
 
@@ -1103,7 +1093,10 @@ int QuantGemm::create_pipeline(const ncnn::Option& opt)
 
     pipeline_ = new ncnn::Pipeline(vkdev);
     if (use_coopmat_)
-        pipeline_->set_local_size_xyz(128, 1, 1);
+    {
+        const int wg_threads = (qtype_ == kQTypeQ8_0 || qtype_ == kQTypeQ4_1) ? 256 : 128;
+        pipeline_->set_local_size_xyz(wg_threads, 1, 1);
+    }
     else
         pipeline_->set_local_size_xyz(16, 16, 1);
 
@@ -1174,10 +1167,20 @@ int QuantGemm::forward(const ncnn::VkMat& bottom_blob, ncnn::VkMat& top_blob, nc
     ncnn::VkMat dispatcher;
     if (use_coopmat_)
     {
-        // local_size = (128, 1, 1), each workgroup covers 64x64 -> gx = ceil(N/64), gy = ceil(M/64)
-        dispatcher.w = ((N_ + 63) / 64) * 128;
-        dispatcher.h = (M + 63) / 64;
-        dispatcher.c = 1;
+        if (qtype_ == kQTypeQ8_0 || qtype_ == kQTypeQ4_1)
+        {
+            // local_size = (256, 1, 1), each workgroup covers 128x128 -> gx = ceil(N/128), gy = ceil(M/128)
+            dispatcher.w = ((N_ + 127) / 128) * 256;
+            dispatcher.h = (M + 127) / 128;
+            dispatcher.c = 1;
+        }
+        else
+        {
+            // local_size = (128, 1, 1), each workgroup covers 64x64 -> gx = ceil(N/64), gy = ceil(M/64)
+            dispatcher.w = ((N_ + 63) / 64) * 128;
+            dispatcher.h = (M + 63) / 64;
+            dispatcher.c = 1;
+        }
     }
     else
     {

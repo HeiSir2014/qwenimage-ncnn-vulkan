@@ -553,10 +553,27 @@ bool QwenModelSet::load_transformer(const ModelPaths& paths, const RuntimeConfig
     }
     if (transformer_lora && transformer_lora->matched_targets() != transformer_lora->expected_targets())
     {
-        fprintf(stderr, "LoRA matched %zu of %zu projection targets\n",
-                transformer_lora->matched_targets(), transformer_lora->expected_targets());
-        unload_transformer();
-        return false;
+        bool blocks_has_quant = false;
+        for (const ncnn::Layer* layer : transformer_blocks->layers())
+        {
+            if (layer && layer->type == "QuantGemm")
+            {
+                blocks_has_quant = true;
+                break;
+            }
+        }
+        if (blocks_has_quant && transformer_lora->matched_targets() > 0)
+        {
+            fprintf(stderr, "LoRA matched %zu of %zu Gemm targets (QuantGemm blocks pre-fused; input/output/PDD/RMSNorm active)\n",
+                    transformer_lora->matched_targets(), transformer_lora->expected_targets());
+        }
+        else
+        {
+            fprintf(stderr, "LoRA matched %zu of %zu projection targets\n",
+                    transformer_lora->matched_targets(), transformer_lora->expected_targets());
+            unload_transformer();
+            return false;
+        }
     }
 #if NCNN_VULKAN
     set_stage_vkallocators(*transformer_input, transformer_blob_vkallocator, transformer_staging_vkallocator);
