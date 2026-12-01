@@ -73,7 +73,16 @@ uint64_t get_available_vae_memory(const ncnn::Net& net, const RuntimeConfig& con
     // measured bf16 encoder weights use 154 mib and decoder weights use 494 mib
     // host weights on a shared heap still count against the same budget
     const uint64_t weights = !net.opt.use_weights_in_host_memory || !has_separate_host_heap(vkdev) ? (encoder ? 160ull : 512ull) * 1024 * 1024 : 0;
-    return budget > weights ? budget - weights : 0;
+    uint64_t avail = budget > weights ? budget - weights : 0;
+    if (config.keep_resident)
+    {
+        // Text encoder + transformer remain resident in VRAM (~10-11 GB on Dynamic Q4),
+        // so cap VAE tile workspace budget to 2.5 GiB to tile 1920x1080/2048x2048 safely without OOM.
+        const uint64_t resident_vae_cap = 2560ull * 1024 * 1024;
+        if (avail > resident_vae_cap)
+            avail = resident_vae_cap;
+    }
+    return avail;
 }
 #endif
 
