@@ -18,6 +18,7 @@ add_executable(qwenimage-ncnn-vulkan
     runtime.cpp
     dupup3d.cpp
     avgdown3d.cpp
+    quant_gemm.cpp
     tokenizer.cpp
     scheduler.cpp
     models.cpp

@@ -1,6 +1,7 @@
 // qwen-image implemented with ncnn library
 
 #include "models.h"
+#include "quant_gemm.h"
 
 #include <filesystem>
 #include <cctype>
@@ -242,6 +243,7 @@ bool load_transformer_blocks_net(ncnn::Net& net, const ModelFiles& files, const 
         fprintf(stderr, "failed to prepare transformer KV-cache param %s\n", files.param.c_str());
         return false;
     }
+    register_quant_gemm_layer(net);
     if (lora && register_transformer_lora(net, lora, TransformerPart::Blocks) != 0)
     {
         fprintf(stderr, "failed to register transformer block LoRA layers\n");

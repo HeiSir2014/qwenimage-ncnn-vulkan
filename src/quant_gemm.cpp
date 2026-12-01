@@ -1,0 +1,574 @@
+// Weight-only quantized Gemm custom layer (Q8_0 / Q4_1, group_size=32) for ncnn Vulkan.
+
+#include "quant_gemm.h"
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+#if NCNN_VULKAN
+#include "gpu.h"
+#include "pipeline.h"
+#endif
+
+namespace qwenimage {
+
+namespace {
+
+constexpr int kQTypeQ8_0 = 1;
+constexpr int kQTypeQ4_1 = 3;
+
+inline float fp16_bits_to_f32(uint16_t h)
+{
+    const uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
+    const uint32_t exp = (h >> 10) & 0x1Fu;
+    const uint32_t mant = h & 0x03FFu;
+    uint32_t bits = 0;
+    if (exp == 0)
+    {
+        if (mant == 0)
+        {
+            bits = sign;
+        }
+        else
+        {
+            uint32_t m = mant;
+            int e = -14;
+            while ((m & 0x0400u) == 0)
+            {
+                m <<= 1;
+                e--;
+            }
+            m &= 0x03FFu;
+            bits = sign | ((uint32_t)(e + 127) << 23) | (m << 13);
+        }
+    }
+    else if (exp == 31)
+    {
+        bits = sign | 0x7F800000u | (mant << 13);
+    }
+    else
+    {
+        bits = sign | ((exp + 112) << 23) | (mant << 13);
+    }
+    float out = 0.f;
+    std::memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+#if NCNN_VULKAN
+
+// Tiled 64x64x32 Shared-Memory Q8_0 GEMM (group_size = 32, 16x16 workgroup, 4x4 thread tile)
+static const char k_quant_gemm_q8_shader[] = R"glsl(
+#version 450
+
+layout(binding = 0) readonly buffer bottom_blob { sfp bottom_blob_data[]; };
+layout(binding = 1) writeonly buffer top_blob { sfp top_blob_data[]; };
+layout(binding = 2) readonly buffer qdata_blob { uint qdata_data[]; };
+layout(binding = 3) readonly buffer scales_blob { uint scales_data[]; };
+
+layout(push_constant) uniform parameter
+{
+    int M;
+    int N;
+    int K;
+    int groups_per_row;
+} p;
+
+shared float A_tile[64][33];
+shared float B_tile[64][33];
+
+void main()
+{
+    const int lx = int(gl_LocalInvocationID.x);
+    const int ly = int(gl_LocalInvocationID.y);
+    const int tid = ly * 16 + lx;
+
+    const int block_n = int(gl_WorkGroupID.x) * 64;
+    const int block_m = int(gl_WorkGroupID.y) * 64;
+
+    float acc[4][4];
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 4; j++)
+            acc[i][j] = 0.0;
+
+    const int k_u32_stride = p.K >> 2;
+
+    for (int g = 0; g < p.groups_per_row; g++)
+    {
+        const int k_base = g << 5;
+
+        // Cooperative load A_tile[64][32] (8 elements per thread)
+        for (int i = 0; i < 8; i++)
+        {
+            const int idx = tid + i * 256;
+            const int row = idx >> 5;
+            const int col = idx & 31;
+            const int gm = block_m + row;
+            if (gm < p.M)
+                A_tile[row][col] = float(buffer_ld1(bottom_blob_data, gm * p.K + k_base + col));
+            else
+                A_tile[row][col] = 0.0;
+        }
+
+        // Cooperative load + dequant B_tile[64][32] (2 uint32 = 8 int8 per thread)
+        for (int i = 0; i < 2; i++)
+        {
+            const int idx = tid + i * 256;
+            const int row = idx >> 3;
+            const int ucol = idx & 7;
+            const int gn = block_n + row;
+            if (gn < p.N)
+            {
+                const int s_idx = gn * p.groups_per_row + g;
+                const vec2 sp = unpackHalf2x16(scales_data[s_idx >> 1]);
+                const float sc = ((s_idx & 1) == 0) ? sp.x : sp.y;
+                const int packed = int(qdata_data[gn * k_u32_stride + (g << 3) + ucol]);
+                const int c0 = ucol << 2;
+                B_tile[row][c0 + 0] = float(bitfieldExtract(packed, 0, 8)) * sc;
+                B_tile[row][c0 + 1] = float(bitfieldExtract(packed, 8, 8)) * sc;
+                B_tile[row][c0 + 2] = float(bitfieldExtract(packed, 16, 8)) * sc;
+                B_tile[row][c0 + 3] = float(bitfieldExtract(packed, 24, 8)) * sc;
+            }
+            else
+            {
+                const int c0 = ucol << 2;
+                B_tile[row][c0 + 0] = 0.0;
+                B_tile[row][c0 + 1] = 0.0;
+                B_tile[row][c0 + 2] = 0.0;
+                B_tile[row][c0 + 3] = 0.0;
+            }
+        }
+
+        barrier();
+
+        const int m0 = ly << 2;
+        const int n0 = lx << 2;
+        for (int k = 0; k < 32; k++)
+        {
+            const float a0 = A_tile[m0 + 0][k];
+            const float a1 = A_tile[m0 + 1][k];
+            const float a2 = A_tile[m0 + 2][k];
+            const float a3 = A_tile[m0 + 3][k];
+
+            const float b0 = B_tile[n0 + 0][k];
+            const float b1 = B_tile[n0 + 1][k];
+            const float b2 = B_tile[n0 + 2][k];
+            const float b3 = B_tile[n0 + 3][k];
+
+            acc[0][0] += a0 * b0; acc[0][1] += a0 * b1; acc[0][2] += a0 * b2; acc[0][3] += a0 * b3;
+            acc[1][0] += a1 * b0; acc[1][1] += a1 * b1; acc[1][2] += a1 * b2; acc[1][3] += a1 * b3;
+            acc[2][0] += a2 * b0; acc[2][1] += a2 * b1; acc[2][2] += a2 * b2; acc[2][3] += a2 * b3;
+            acc[3][0] += a3 * b0; acc[3][1] += a3 * b1; acc[3][2] += a3 * b2; acc[3][3] += a3 * b3;
+        }
+
+        barrier();
+    }
+
+    const int gm0 = block_m + (ly << 2);
+    const int gn0 = block_n + (lx << 2);
+    for (int i = 0; i < 4; i++)
+    {
+        const int gm = gm0 + i;
+        if (gm >= p.M)
+            break;
+        for (int j = 0; j < 4; j++)
+        {
+            const int gn = gn0 + j;
+            if (gn < p.N)
+                buffer_st1(top_blob_data, gm * p.N + gn, acc[i][j]);
+        }
+    }
+}
+)glsl";
+
+// Tiled 64x64x32 Shared-Memory Q4_1 GEMM (group_size = 32, 16x16 workgroup, 4x4 thread tile)
+static const char k_quant_gemm_q4_1_shader[] = R"glsl(
+#version 450
+
+layout(binding = 0) readonly buffer bottom_blob { sfp bottom_blob_data[]; };
+layout(binding = 1) writeonly buffer top_blob { sfp top_blob_data[]; };
+layout(binding = 2) readonly buffer qdata_blob { uint qdata_data[]; };
+layout(binding = 3) readonly buffer scales_blob { uint scales_data[]; };
+
+layout(push_constant) uniform parameter
+{
+    int M;
+    int N;
+    int K;
+    int groups_per_row;
+} p;
+
+shared float A_tile[64][33];
+shared float B_tile[64][33];
+
+void main()
+{
+    const int lx = int(gl_LocalInvocationID.x);
+    const int ly = int(gl_LocalInvocationID.y);
+    const int tid = ly * 16 + lx;
+
+    const int block_n = int(gl_WorkGroupID.x) * 64;
+    const int block_m = int(gl_WorkGroupID.y) * 64;
+
+    float acc[4][4];
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 4; j++)
+            acc[i][j] = 0.0;
+
+    const int k_u32_stride = p.K >> 3;
+
+    for (int g = 0; g < p.groups_per_row; g++)
+    {
+        const int k_base = g << 5;
+
+        // Cooperative load A_tile[64][32] (8 elements per thread)
+        for (int i = 0; i < 8; i++)
+        {
+            const int idx = tid + i * 256;
+            const int row = idx >> 5;
+            const int col = idx & 31;
+            const int gm = block_m + row;
+            if (gm < p.M)
+                A_tile[row][col] = float(buffer_ld1(bottom_blob_data, gm * p.K + k_base + col));
+            else
+                A_tile[row][col] = 0.0;
+        }
+
+        // Cooperative load + dequant B_tile[64][32] (1 uint32 = 8 nibbles per thread)
+        {
+            const int row = tid >> 2;
+            const int ucol = tid & 3;
+            const int gn = block_n + row;
+            const int c0 = ucol << 3;
+            if (gn < p.N)
+            {
+                const vec2 sm = unpackHalf2x16(scales_data[gn * p.groups_per_row + g]);
+                const float sc = sm.x;
+                const float mn = sm.y;
+                const uint packed = qdata_data[gn * k_u32_stride + (g << 2) + ucol];
+                B_tile[row][c0 + 0] = float((packed >> 0)  & 0xFu) * sc + mn;
+                B_tile[row][c0 + 1] = float((packed >> 4)  & 0xFu) * sc + mn;
+                B_tile[row][c0 + 2] = float((packed >> 8)  & 0xFu) * sc + mn;
+                B_tile[row][c0 + 3] = float((packed >> 12) & 0xFu) * sc + mn;
+                B_tile[row][c0 + 4] = float((packed >> 16) & 0xFu) * sc + mn;
+                B_tile[row][c0 + 5] = float((packed >> 20) & 0xFu) * sc + mn;
+                B_tile[row][c0 + 6] = float((packed >> 24) & 0xFu) * sc + mn;
+                B_tile[row][c0 + 7] = float((packed >> 28) & 0xFu) * sc + mn;
+            }
+            else
+            {
+                for (int j = 0; j < 8; j++)
+                    B_tile[row][c0 + j] = 0.0;
+            }
+        }
+
+        barrier();
+
+        const int m0 = ly << 2;
+        const int n0 = lx << 2;
+        for (int k = 0; k < 32; k++)
+        {
+            const float a0 = A_tile[m0 + 0][k];
+            const float a1 = A_tile[m0 + 1][k];
+            const float a2 = A_tile[m0 + 2][k];
+            const float a3 = A_tile[m0 + 3][k];
+
+            const float b0 = B_tile[n0 + 0][k];
+            const float b1 = B_tile[n0 + 1][k];
+            const float b2 = B_tile[n0 + 2][k];
+            const float b3 = B_tile[n0 + 3][k];
+
+            acc[0][0] += a0 * b0; acc[0][1] += a0 * b1; acc[0][2] += a0 * b2; acc[0][3] += a0 * b3;
+            acc[1][0] += a1 * b0; acc[1][1] += a1 * b1; acc[1][2] += a1 * b2; acc[1][3] += a1 * b3;
+            acc[2][0] += a2 * b0; acc[2][1] += a2 * b1; acc[2][2] += a2 * b2; acc[2][3] += a2 * b3;
+            acc[3][0] += a3 * b0; acc[3][1] += a3 * b1; acc[3][2] += a3 * b2; acc[3][3] += a3 * b3;
+        }
+
+        barrier();
+    }
+
+    const int gm0 = block_m + (ly << 2);
+    const int gn0 = block_n + (lx << 2);
+    for (int i = 0; i < 4; i++)
+    {
+        const int gm = gm0 + i;
+        if (gm >= p.M)
+            break;
+        for (int j = 0; j < 4; j++)
+        {
+            const int gn = gn0 + j;
+            if (gn < p.N)
+                buffer_st1(top_blob_data, gm * p.N + gn, acc[i][j]);
+        }
+    }
+}
+)glsl";
+
+#endif // NCNN_VULKAN
+
+} // namespace
+
+QuantGemm::QuantGemm()
+    : qtype_(0), N_(0), K_(0), group_size_(32)
+#if NCNN_VULKAN
+    , pipeline_(nullptr)
+#endif
+{
+    one_blob_only = true;
+    support_inplace = false;
+    support_packing = false;
+    support_bf16_storage = true;
+    support_fp16_storage = false;
+    support_int8_storage = false;
+
+    support_vulkan = true;
+    support_vulkan_packing = false;
+    support_vulkan_any_packing = false;
+}
+
+int QuantGemm::load_param(const ncnn::ParamDict& pd)
+{
+    qtype_ = pd.get(0, 0);
+    N_ = pd.get(1, 0);
+    K_ = pd.get(2, 0);
+    group_size_ = pd.get(3, 32);
+
+    if ((qtype_ != kQTypeQ8_0 && qtype_ != kQTypeQ4_1)
+        || N_ <= 0 || K_ <= 0 || group_size_ != 32
+        || (N_ % 2) != 0 || (K_ % 32) != 0)
+    {
+        fprintf(stderr, "QuantGemm invalid params: qtype=%d N=%d K=%d G=%d\n", qtype_, N_, K_, group_size_);
+        return -1;
+    }
+    return 0;
+}
+
+int QuantGemm::load_model(const ncnn::ModelBin& mb)
+{
+    const int groups_per_row = K_ / group_size_;
+    if (qtype_ == kQTypeQ8_0)
+    {
+        qdata_ = mb.load(N_ * (K_ / 4), 1);
+        scales_ = mb.load((N_ * groups_per_row) / 2, 1);
+    }
+    else if (qtype_ == kQTypeQ4_1)
+    {
+        qdata_ = mb.load(N_ * (K_ / 8), 1);
+        scales_ = mb.load(N_ * groups_per_row, 1);
+    }
+    else
+    {
+        return -1;
+    }
+
+    if (qdata_.empty() || scales_.empty())
+        return -100;
+    return 0;
+}
+
+inline float bf16_bits_to_f32(uint16_t b)
+{
+    uint32_t bits = static_cast<uint32_t>(b) << 16;
+    float out = 0.f;
+    std::memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+inline uint16_t f32_to_bf16_bits(float v)
+{
+    uint32_t bits = 0;
+    std::memcpy(&bits, &v, sizeof(bits));
+    const uint32_t rounding = 0x7FFFu + ((bits >> 16) & 1u);
+    return static_cast<uint16_t>((bits + rounding) >> 16);
+}
+
+int QuantGemm::forward(const ncnn::Mat& bottom_blob, ncnn::Mat& top_blob, const ncnn::Option& opt) const
+{
+    if (bottom_blob.dims != 2 || bottom_blob.w != K_ || bottom_blob.elempack != 1
+        || (bottom_blob.elemsize != 4u && bottom_blob.elemsize != 2u))
+        return -1;
+
+    const bool is_bf16 = (bottom_blob.elemsize == 2u);
+    const int M = bottom_blob.h;
+    top_blob.create(N_, M, bottom_blob.elemsize, 1, opt.blob_allocator);
+    if (top_blob.empty())
+        return -100;
+
+    const int groups_per_row = K_ / group_size_;
+    const uint8_t* qbytes = static_cast<const uint8_t*>(qdata_.data);
+    const uint16_t* s_u16 = static_cast<const uint16_t*>(scales_.data);
+
+    #pragma omp parallel for num_threads(opt.num_threads)
+    for (int m = 0; m < M; m++)
+    {
+        std::vector<float> a_tmp;
+        const float* a_row = nullptr;
+        if (is_bf16)
+        {
+            a_tmp.resize(K_);
+            const uint16_t* src_bf16 = bottom_blob.row<const uint16_t>(m);
+            for (int k = 0; k < K_; k++)
+                a_tmp[k] = bf16_bits_to_f32(src_bf16[k]);
+            a_row = a_tmp.data();
+        }
+        else
+        {
+            a_row = bottom_blob.row(m);
+        }
+
+        float* c_row_f32 = is_bf16 ? nullptr : top_blob.row(m);
+        uint16_t* c_row_bf16 = is_bf16 ? top_blob.row<uint16_t>(m) : nullptr;
+        for (int n = 0; n < N_; n++)
+        {
+            float sum = 0.f;
+            if (qtype_ == kQTypeQ8_0)
+            {
+                const int8_t* b_q = reinterpret_cast<const int8_t*>(qbytes) + (size_t)n * K_;
+                const uint16_t* b_s = s_u16 + (size_t)n * groups_per_row;
+                for (int g = 0; g < groups_per_row; g++)
+                {
+                    const float sc = fp16_bits_to_f32(b_s[g]);
+                    const int base = g * 32;
+                    float gsum = 0.f;
+                    for (int i = 0; i < 32; i++)
+                        gsum += a_row[base + i] * (float)b_q[base + i];
+                    sum += gsum * sc;
+                }
+            }
+            else
+            {
+                const uint8_t* b_q = qbytes + (size_t)n * (K_ / 2);
+                const uint16_t* b_sm = s_u16 + (size_t)n * groups_per_row * 2;
+                for (int g = 0; g < groups_per_row; g++)
+                {
+                    const float sc = fp16_bits_to_f32(b_sm[g * 2]);
+                    const float mn = fp16_bits_to_f32(b_sm[g * 2 + 1]);
+                    const int abase = g * 32;
+                    const int qbase = g * 16;
+                    for (int p = 0; p < 16; p++)
+                    {
+                        const uint8_t packed = b_q[qbase + p];
+                        const float w0 = (float)(packed & 0x0Fu) * sc + mn;
+                        const float w1 = (float)((packed >> 4) & 0x0Fu) * sc + mn;
+                        sum += a_row[abase + p * 2] * w0 + a_row[abase + p * 2 + 1] * w1;
+                    }
+                }
+            }
+            if (is_bf16)
+                c_row_bf16[n] = f32_to_bf16_bits(sum);
+            else
+                c_row_f32[n] = sum;
+        }
+    }
+    return 0;
+}
+
+#if NCNN_VULKAN
+
+int QuantGemm::create_pipeline(const ncnn::Option& opt)
+{
+    if (!opt.use_vulkan_compute)
+        return 0;
+
+    const char* shader_src = (qtype_ == kQTypeQ8_0) ? k_quant_gemm_q8_shader : k_quant_gemm_q4_1_shader;
+    std::vector<uint32_t> spirv;
+    const int compile_ret = ncnn::compile_spirv_module(shader_src, opt, spirv);
+    if (compile_ret != 0)
+    {
+        fprintf(stderr, "QuantGemm failed to compile SPIR-V shader (qtype=%d, ret=%d)\n", qtype_, compile_ret);
+        return compile_ret;
+    }
+
+    pipeline_ = new ncnn::Pipeline(vkdev);
+    pipeline_->set_local_size_xyz(16, 16, 1);
+
+    const int pipeline_ret = pipeline_->create(
+        spirv.data(), spirv.size() * sizeof(uint32_t),
+        std::vector<ncnn::vk_specialization_type>());
+    if (pipeline_ret != 0)
+    {
+        delete pipeline_;
+        pipeline_ = nullptr;
+        return pipeline_ret;
+    }
+    return 0;
+}
+
+int QuantGemm::destroy_pipeline(const ncnn::Option&)
+{
+    delete pipeline_;
+    pipeline_ = nullptr;
+    qdata_vk_.release();
+    scales_vk_.release();
+    return 0;
+}
+
+int QuantGemm::upload_model(ncnn::VkTransfer& cmd, const ncnn::Option& opt)
+{
+    // CRITICAL: disable bf16/fp16/packing conversion so raw uint32 quantized bytes upload bit-exact!
+    ncnn::Option raw_opt = opt;
+    raw_opt.use_bf16_storage = false;
+    raw_opt.use_bf16_packed = false;
+    raw_opt.use_fp16_storage = false;
+    raw_opt.use_fp16_packed = false;
+    raw_opt.use_packing_layout = false;
+
+    cmd.record_upload(qdata_, qdata_vk_, raw_opt);
+    cmd.record_upload(scales_, scales_vk_, raw_opt);
+    if (opt.lightmode)
+    {
+        qdata_.release();
+        scales_.release();
+    }
+    return 0;
+}
+
+int QuantGemm::forward(const ncnn::VkMat& bottom_blob, ncnn::VkMat& top_blob, ncnn::VkCompute& cmd, const ncnn::Option& opt) const
+{
+    if (bottom_blob.dims != 2 || bottom_blob.w != K_ || bottom_blob.elempack != 1)
+        return -1;
+
+    const int M = bottom_blob.h;
+    const size_t out_elemsize = bottom_blob.elemsize;
+    top_blob.create(N_, M, out_elemsize, 1, opt.blob_vkallocator);
+    if (top_blob.empty())
+        return -100;
+
+    std::vector<ncnn::VkMat> bindings(4);
+    bindings[0] = bottom_blob;
+    bindings[1] = top_blob;
+    bindings[2] = qdata_vk_;
+    bindings[3] = scales_vk_;
+
+    std::vector<ncnn::vk_constant_type> constants(4);
+    constants[0].i = M;
+    constants[1].i = N_;
+    constants[2].i = K_;
+    constants[3].i = K_ / group_size_;
+
+    // Workgroup covers 64x64 with local_size 16x16 -> dispatcher size is ceil(N/4) x ceil(M/4)
+    ncnn::VkMat dispatcher;
+    dispatcher.w = (N_ + 3) / 4;
+    dispatcher.h = (M + 3) / 4;
+    dispatcher.c = 1;
+
+    cmd.record_pipeline(pipeline_, bindings, constants, dispatcher);
+    return 0;
+}
+
+#endif // NCNN_VULKAN
+
+static ncnn::Layer* quant_gemm_layer_creator(void*)
+{
+    return new QuantGemm;
+}
+
+void register_quant_gemm_layer(ncnn::Net& net)
+{
+    net.register_custom_layer("QuantGemm", quant_gemm_layer_creator);
+}
+
+} // namespace qwenimage

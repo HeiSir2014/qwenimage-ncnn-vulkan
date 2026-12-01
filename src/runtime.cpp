@@ -4,6 +4,7 @@
 #include "gpu.h"
 #include "dupup3d.h"
 #include "avgdown3d.h"
+#include "quant_gemm.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -212,6 +213,7 @@ bool load_net(ncnn::Net& net, const ModelFiles& files, const RuntimeConfig& conf
         }
     }
 #endif
+    register_quant_gemm_layer(net);
     if (stage == ModelStage::VaeDecoder)
         register_dupup3d_layer(net);
     if (stage == ModelStage::VaeEncoder)
