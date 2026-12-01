@@ -5,8 +5,10 @@
 #endif
 #include "c_api.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -286,7 +288,10 @@ QI_API int32_t qi_engine_generate(
         const bool has_neg = req->negative_prompt && *req->negative_prompt;
         const float guidance_scale = req->guidance_scale > 0.f ? req->guidance_scale : 1.f;
         const int steps = req->steps > 0 ? req->steps : (is_turbo_model_dir(engine->model_dir) ? 8 : 40);
-        const int condition_resolution = (width > height) ? width : height;
+        // Compute condition resolution from output pixel area (sqrt(W*H)), capped at 1024 (1M px)
+        // so wide/tall outputs like 1920x1080 never inflate reference images to 1920x1920 / 2560x1440.
+        const int area_side = static_cast<int>(std::lround(std::sqrt(static_cast<double>(width) * static_cast<double>(height))));
+        const int condition_resolution = std::min(1024, std::max(32, area_side));
         if (!prepare_native_edit_request(
                 engine->model_dir,
                 ref_paths,

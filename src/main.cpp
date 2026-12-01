@@ -407,8 +407,9 @@ int main(int argc, char** argv)
 
     const int width = request.width > 0 ? request.width : 1024;
     const int height = request.height > 0 ? request.height : 1024;
-    // use the longest output side as the reference-image resolution
-    const int condition_resolution = std::max(width, height);
+    // Derive reference-image area budget from output pixel area sqrt(W*H), capped at 1024 (1M px)
+    const int area_side = static_cast<int>(std::lround(std::sqrt(static_cast<double>(width) * static_cast<double>(height))));
+    const int condition_resolution = std::min(1024, std::max(32, area_side));
     fprintf(stderr, "prompt = %s\n", request.prompt.c_str());
     fprintf(stderr, "negative-prompt = %s\n", request.negative_prompt.c_str());
     fprintf(stderr, "output-path = %s\n", request.output.c_str());
