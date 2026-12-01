@@ -307,6 +307,315 @@ void main()
 }
 )glsl";
 
+// Stage 2: VK_KHR_cooperative_matrix (fp16 16x16x16 -> fp32 acc) Q8_0 GEMM
+// 4 Subgroups (128 threads) per 64x64x32 tile -> 2x2 subgroups, each owning 2x2 (16x16) coopmats
+static const char k_quant_gemm_q8_coopmat_shader[] = R"glsl(
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_cooperative_matrix : require
+
+layout(binding = 0) readonly buffer bottom_blob { sfp bottom_blob_data[]; };
+layout(binding = 1) writeonly buffer top_blob { sfp top_blob_data[]; };
+layout(binding = 2) readonly buffer qdata_blob { uint qdata_data[]; };
+layout(binding = 3) readonly buffer scales_blob { uint scales_data[]; };
+
+layout(push_constant) uniform parameter
+{
+    int M;
+    int N;
+    int K;
+    int groups_per_row;
+} p;
+
+shared float16_t A_tile[64 * 32];
+shared float16_t B_tile[64 * 32];
+shared float C_scratch[4 * 256];
+
+void main()
+{
+    const int tid = int(gl_LocalInvocationID.x);
+    const int sg_id = tid >> 5;
+    const int lane = tid & 31;
+    const int sg_m = sg_id >> 1;
+    const int sg_n = sg_id & 1;
+
+    const int block_n = int(gl_WorkGroupID.x) * 64;
+    const int block_m = int(gl_WorkGroupID.y) * 64;
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc00 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc01 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc10 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc11 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+    const int k_u32_stride = p.K >> 2;
+
+    for (int g = 0; g < p.groups_per_row; g++)
+    {
+        const int k_base = g << 5;
+
+        for (int i = 0; i < 16; i++)
+        {
+            const int idx = tid + i * 128;
+            const int row = idx >> 5;
+            const int col = idx & 31;
+            const int gm = block_m + row;
+            A_tile[idx] = (gm < p.M) ? float16_t(float(buffer_ld1(bottom_blob_data, gm * p.K + k_base + col))) : float16_t(0.0);
+        }
+
+        for (int i = 0; i < 4; i++)
+        {
+            const int idx = tid + i * 128;
+            const int row = idx >> 3;
+            const int ucol = idx & 7;
+            const int gn = block_n + row;
+            const int c0 = (row << 5) + (ucol << 2);
+            if (gn < p.N)
+            {
+                const int s_idx = gn * p.groups_per_row + g;
+                const vec2 sp = unpackHalf2x16(scales_data[s_idx >> 1]);
+                const float sc = ((s_idx & 1) == 0) ? sp.x : sp.y;
+                const int packed = int(qdata_data[gn * k_u32_stride + (g << 3) + ucol]);
+                B_tile[c0 + 0] = float16_t(float(bitfieldExtract(packed, 0, 8)) * sc);
+                B_tile[c0 + 1] = float16_t(float(bitfieldExtract(packed, 8, 8)) * sc);
+                B_tile[c0 + 2] = float16_t(float(bitfieldExtract(packed, 16, 8)) * sc);
+                B_tile[c0 + 3] = float16_t(float(bitfieldExtract(packed, 24, 8)) * sc);
+            }
+            else
+            {
+                B_tile[c0 + 0] = float16_t(0.0);
+                B_tile[c0 + 1] = float16_t(0.0);
+                B_tile[c0 + 2] = float16_t(0.0);
+                B_tile[c0 + 3] = float16_t(0.0);
+            }
+        }
+
+        barrier();
+
+        for (int ks = 0; ks < 2; ks++)
+        {
+            const int k_off = ks * 16;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a0;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a1;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b0;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b1;
+
+            coopMatLoad(a0, A_tile, (sg_m * 32 + 0)  * 32 + k_off, 32, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(a1, A_tile, (sg_m * 32 + 16) * 32 + k_off, 32, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b0, B_tile, (sg_n * 32 + 0)  * 32 + k_off, 32, gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(b1, B_tile, (sg_n * 32 + 16) * 32 + k_off, 32, gl_CooperativeMatrixLayoutColumnMajor);
+
+            acc00 = coopMatMulAdd(a0, b0, acc00);
+            acc01 = coopMatMulAdd(a0, b1, acc01);
+            acc10 = coopMatMulAdd(a1, b0, acc10);
+            acc11 = coopMatMulAdd(a1, b1, acc11);
+        }
+
+        barrier();
+    }
+
+    const int sg_base = sg_id * 256;
+    const int base_m = block_m + sg_m * 32;
+    const int base_n = block_n + sg_n * 32;
+
+    coopMatStore(acc00, C_scratch, sg_base, 16, gl_CooperativeMatrixLayoutRowMajor);
+    subgroupMemoryBarrierShared();
+    for (int e = 0; e < 8; e++) {
+        const int li = lane + e * 32;
+        const int gm = base_m + (li >> 4);
+        const int gn = base_n + (li & 15);
+        if (gm < p.M && gn < p.N) buffer_st1(top_blob_data, gm * p.N + gn, C_scratch[sg_base + li]);
+    }
+    subgroupMemoryBarrierShared();
+
+    coopMatStore(acc01, C_scratch, sg_base, 16, gl_CooperativeMatrixLayoutRowMajor);
+    subgroupMemoryBarrierShared();
+    for (int e = 0; e < 8; e++) {
+        const int li = lane + e * 32;
+        const int gm = base_m + (li >> 4);
+        const int gn = base_n + 16 + (li & 15);
+        if (gm < p.M && gn < p.N) buffer_st1(top_blob_data, gm * p.N + gn, C_scratch[sg_base + li]);
+    }
+    subgroupMemoryBarrierShared();
+
+    coopMatStore(acc10, C_scratch, sg_base, 16, gl_CooperativeMatrixLayoutRowMajor);
+    subgroupMemoryBarrierShared();
+    for (int e = 0; e < 8; e++) {
+        const int li = lane + e * 32;
+        const int gm = base_m + 16 + (li >> 4);
+        const int gn = base_n + (li & 15);
+        if (gm < p.M && gn < p.N) buffer_st1(top_blob_data, gm * p.N + gn, C_scratch[sg_base + li]);
+    }
+    subgroupMemoryBarrierShared();
+
+    coopMatStore(acc11, C_scratch, sg_base, 16, gl_CooperativeMatrixLayoutRowMajor);
+    subgroupMemoryBarrierShared();
+    for (int e = 0; e < 8; e++) {
+        const int li = lane + e * 32;
+        const int gm = base_m + 16 + (li >> 4);
+        const int gn = base_n + 16 + (li & 15);
+        if (gm < p.M && gn < p.N) buffer_st1(top_blob_data, gm * p.N + gn, C_scratch[sg_base + li]);
+    }
+}
+)glsl";
+
+// Stage 2: VK_KHR_cooperative_matrix (fp16 16x16x16 -> fp32 acc) Q4_1 GEMM
+static const char k_quant_gemm_q4_1_coopmat_shader[] = R"glsl(
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_cooperative_matrix : require
+
+layout(binding = 0) readonly buffer bottom_blob { sfp bottom_blob_data[]; };
+layout(binding = 1) writeonly buffer top_blob { sfp top_blob_data[]; };
+layout(binding = 2) readonly buffer qdata_blob { uint qdata_data[]; };
+layout(binding = 3) readonly buffer scales_blob { uint scales_data[]; };
+
+layout(push_constant) uniform parameter
+{
+    int M;
+    int N;
+    int K;
+    int groups_per_row;
+} p;
+
+shared float16_t A_tile[64 * 32];
+shared float16_t B_tile[64 * 32];
+shared float C_scratch[4 * 256];
+
+void main()
+{
+    const int tid = int(gl_LocalInvocationID.x);
+    const int sg_id = tid >> 5;
+    const int lane = tid & 31;
+    const int sg_m = sg_id >> 1;
+    const int sg_n = sg_id & 1;
+
+    const int block_n = int(gl_WorkGroupID.x) * 64;
+    const int block_m = int(gl_WorkGroupID.y) * 64;
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc00 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc01 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc10 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc11 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+    const int k_u32_stride = p.K >> 3;
+
+    for (int g = 0; g < p.groups_per_row; g++)
+    {
+        const int k_base = g << 5;
+
+        for (int i = 0; i < 16; i++)
+        {
+            const int idx = tid + i * 128;
+            const int row = idx >> 5;
+            const int col = idx & 31;
+            const int gm = block_m + row;
+            A_tile[idx] = (gm < p.M) ? float16_t(float(buffer_ld1(bottom_blob_data, gm * p.K + k_base + col))) : float16_t(0.0);
+        }
+
+        for (int i = 0; i < 2; i++)
+        {
+            const int idx = tid + i * 128;
+            const int row = idx >> 2;
+            const int ucol = idx & 3;
+            const int gn = block_n + row;
+            const int c0 = (row << 5) + (ucol << 3);
+            if (gn < p.N)
+            {
+                const vec2 sm = unpackHalf2x16(scales_data[gn * p.groups_per_row + g]);
+                const float sc = sm.x;
+                const float mn = sm.y;
+                const uint packed = qdata_data[gn * k_u32_stride + (g << 2) + ucol];
+                B_tile[c0 + 0] = float16_t(float((packed >> 0)  & 0xFu) * sc + mn);
+                B_tile[c0 + 1] = float16_t(float((packed >> 4)  & 0xFu) * sc + mn);
+                B_tile[c0 + 2] = float16_t(float((packed >> 8)  & 0xFu) * sc + mn);
+                B_tile[c0 + 3] = float16_t(float((packed >> 12) & 0xFu) * sc + mn);
+                B_tile[c0 + 4] = float16_t(float((packed >> 16) & 0xFu) * sc + mn);
+                B_tile[c0 + 5] = float16_t(float((packed >> 20) & 0xFu) * sc + mn);
+                B_tile[c0 + 6] = float16_t(float((packed >> 24) & 0xFu) * sc + mn);
+                B_tile[c0 + 7] = float16_t(float((packed >> 28) & 0xFu) * sc + mn);
+            }
+            else
+            {
+                for (int j = 0; j < 8; j++)
+                    B_tile[c0 + j] = float16_t(0.0);
+            }
+        }
+
+        barrier();
+
+        for (int ks = 0; ks < 2; ks++)
+        {
+            const int k_off = ks * 16;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a0;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a1;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b0;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b1;
+
+            coopMatLoad(a0, A_tile, (sg_m * 32 + 0)  * 32 + k_off, 32, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(a1, A_tile, (sg_m * 32 + 16) * 32 + k_off, 32, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b0, B_tile, (sg_n * 32 + 0)  * 32 + k_off, 32, gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(b1, B_tile, (sg_n * 32 + 16) * 32 + k_off, 32, gl_CooperativeMatrixLayoutColumnMajor);
+
+            acc00 = coopMatMulAdd(a0, b0, acc00);
+            acc01 = coopMatMulAdd(a0, b1, acc01);
+            acc10 = coopMatMulAdd(a1, b0, acc10);
+            acc11 = coopMatMulAdd(a1, b1, acc11);
+        }
+
+        barrier();
+    }
+
+    const int sg_base = sg_id * 256;
+    const int base_m = block_m + sg_m * 32;
+    const int base_n = block_n + sg_n * 32;
+
+    coopMatStore(acc00, C_scratch, sg_base, 16, gl_CooperativeMatrixLayoutRowMajor);
+    subgroupMemoryBarrierShared();
+    for (int e = 0; e < 8; e++) {
+        const int li = lane + e * 32;
+        const int gm = base_m + (li >> 4);
+        const int gn = base_n + (li & 15);
+        if (gm < p.M && gn < p.N) buffer_st1(top_blob_data, gm * p.N + gn, C_scratch[sg_base + li]);
+    }
+    subgroupMemoryBarrierShared();
+
+    coopMatStore(acc01, C_scratch, sg_base, 16, gl_CooperativeMatrixLayoutRowMajor);
+    subgroupMemoryBarrierShared();
+    for (int e = 0; e < 8; e++) {
+        const int li = lane + e * 32;
+        const int gm = base_m + (li >> 4);
+        const int gn = base_n + 16 + (li & 15);
+        if (gm < p.M && gn < p.N) buffer_st1(top_blob_data, gm * p.N + gn, C_scratch[sg_base + li]);
+    }
+    subgroupMemoryBarrierShared();
+
+    coopMatStore(acc10, C_scratch, sg_base, 16, gl_CooperativeMatrixLayoutRowMajor);
+    subgroupMemoryBarrierShared();
+    for (int e = 0; e < 8; e++) {
+        const int li = lane + e * 32;
+        const int gm = base_m + 16 + (li >> 4);
+        const int gn = base_n + (li & 15);
+        if (gm < p.M && gn < p.N) buffer_st1(top_blob_data, gm * p.N + gn, C_scratch[sg_base + li]);
+    }
+    subgroupMemoryBarrierShared();
+
+    coopMatStore(acc11, C_scratch, sg_base, 16, gl_CooperativeMatrixLayoutRowMajor);
+    subgroupMemoryBarrierShared();
+    for (int e = 0; e < 8; e++) {
+        const int li = lane + e * 32;
+        const int gm = base_m + 16 + (li >> 4);
+        const int gn = base_n + 16 + (li & 15);
+        if (gm < p.M && gn < p.N) buffer_st1(top_blob_data, gm * p.N + gn, C_scratch[sg_base + li]);
+    }
+}
+)glsl";
+
 #endif // NCNN_VULKAN
 
 } // namespace
@@ -314,7 +623,7 @@ void main()
 QuantGemm::QuantGemm()
     : qtype_(0), N_(0), K_(0), group_size_(32)
 #if NCNN_VULKAN
-    , pipeline_(nullptr)
+    , pipeline_(nullptr), use_coopmat_(false)
 #endif
 {
     one_blob_only = true;
@@ -473,9 +782,27 @@ int QuantGemm::create_pipeline(const ncnn::Option& opt)
     if (!opt.use_vulkan_compute)
         return 0;
 
-    const char* shader_src = (qtype_ == kQTypeQ8_0) ? k_quant_gemm_q8_shader : k_quant_gemm_q4_1_shader;
+    use_coopmat_ = opt.use_cooperative_matrix
+                   && vkdev->info.support_VK_KHR_cooperative_matrix()
+                   && vkdev->info.support_cooperative_matrix()
+                   && vkdev->info.subgroup_size() == 32;
+
+    const char* shader_src = nullptr;
+    if (use_coopmat_)
+        shader_src = (qtype_ == kQTypeQ8_0) ? k_quant_gemm_q8_coopmat_shader : k_quant_gemm_q4_1_coopmat_shader;
+    else
+        shader_src = (qtype_ == kQTypeQ8_0) ? k_quant_gemm_q8_shader : k_quant_gemm_q4_1_shader;
+
     std::vector<uint32_t> spirv;
-    const int compile_ret = ncnn::compile_spirv_module(shader_src, opt, spirv);
+    int compile_ret = ncnn::compile_spirv_module(shader_src, opt, spirv);
+    if (compile_ret != 0 && use_coopmat_)
+    {
+        fprintf(stderr, "QuantGemm coopmat SPIR-V compile failed (ret=%d), falling back to SIMT\n", compile_ret);
+        use_coopmat_ = false;
+        shader_src = (qtype_ == kQTypeQ8_0) ? k_quant_gemm_q8_shader : k_quant_gemm_q4_1_shader;
+        spirv.clear();
+        compile_ret = ncnn::compile_spirv_module(shader_src, opt, spirv);
+    }
     if (compile_ret != 0)
     {
         fprintf(stderr, "QuantGemm failed to compile SPIR-V shader (qtype=%d, ret=%d)\n", qtype_, compile_ret);
@@ -483,7 +810,10 @@ int QuantGemm::create_pipeline(const ncnn::Option& opt)
     }
 
     pipeline_ = new ncnn::Pipeline(vkdev);
-    pipeline_->set_local_size_xyz(16, 16, 1);
+    if (use_coopmat_)
+        pipeline_->set_local_size_xyz(128, 1, 1);
+    else
+        pipeline_->set_local_size_xyz(16, 16, 1);
 
     const int pipeline_ret = pipeline_->create(
         spirv.data(), spirv.size() * sizeof(uint32_t),
@@ -549,11 +879,21 @@ int QuantGemm::forward(const ncnn::VkMat& bottom_blob, ncnn::VkMat& top_blob, nc
     constants[2].i = K_;
     constants[3].i = K_ / group_size_;
 
-    // Workgroup covers 64x64 with local_size 16x16 -> dispatcher size is ceil(N/4) x ceil(M/4)
     ncnn::VkMat dispatcher;
-    dispatcher.w = (N_ + 3) / 4;
-    dispatcher.h = (M + 3) / 4;
-    dispatcher.c = 1;
+    if (use_coopmat_)
+    {
+        // local_size = (128, 1, 1), each workgroup covers 64x64 -> gx = ceil(N/64), gy = ceil(M/64)
+        dispatcher.w = ((N_ + 63) / 64) * 128;
+        dispatcher.h = (M + 63) / 64;
+        dispatcher.c = 1;
+    }
+    else
+    {
+        // Workgroup covers 64x64 with local_size 16x16 -> dispatcher size is ceil(N/4) x ceil(M/4)
+        dispatcher.w = (N_ + 3) / 4;
+        dispatcher.h = (M + 3) / 4;
+        dispatcher.c = 1;
+    }
 
     cmd.record_pipeline(pipeline_, bindings, constants, dispatcher);
     return 0;
