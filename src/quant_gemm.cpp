@@ -308,9 +308,9 @@ void main()
 }
 )glsl";
 
-// Stage 2+: Optimized VK_KHR_cooperative_matrix (fp16 16x16x16 -> fp32 acc) Q8_0 GEMM
-// 8 Subgroups (256 threads) per 128x128x32 tile -> 4x2 subgroups, each owning 2x4 (32x64) = 8 coopmats
-// Padded stride=40 float16_t eliminates 32-bank shared memory conflicts on Ada/Ampere
+// Stage 2+: Autotuned Winner VK_KHR_cooperative_matrix (fp16 16x16x16 -> fp32 acc) Q8_0 GEMM
+// 4 Subgroups (128 threads) per 64x128x32 tile -> 2x2 subgroups, each owning 2x4 (32x64) = 8 coopmats
+// 19.5 KB SMEM + padded stride=40 maximizes Ada Lovelace SM occupancy while keeping 16 MMA/barrier
 static const char k_quant_gemm_q8_coopmat_shader[] = R"glsl(
 #version 450
 #extension GL_KHR_shader_subgroup_basic : require
@@ -332,20 +332,20 @@ layout(push_constant) uniform parameter
     int groups_per_row;
 } p;
 
-shared float16_t A_tile[128 * 40];
+shared float16_t A_tile[64 * 40];
 shared float16_t B_tile[128 * 40];
-shared float C_scratch[8 * 256];
+shared float C_scratch[4 * 256];
 
 void main()
 {
     const int tid = int(gl_LocalInvocationID.x);
     const int sg_id = tid >> 5;
     const int lane = tid & 31;
-    const int sg_m = sg_id >> 1; // 0..3 (4 rows of 32 = 128)
+    const int sg_m = sg_id >> 1; // 0..1 (2 rows of 32 = 64)
     const int sg_n = sg_id & 1;  // 0..1 (2 cols of 64 = 128)
 
     const int block_n = int(gl_WorkGroupID.x) * 128;
-    const int block_m = int(gl_WorkGroupID.y) * 128;
+    const int block_m = int(gl_WorkGroupID.y) * 64;
 
     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc00 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc01 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
@@ -364,16 +364,16 @@ void main()
 
         for (int i = 0; i < 16; i++)
         {
-            const int idx = tid + i * 256;
+            const int idx = tid + i * 128;
             const int row = idx >> 5;
             const int col = idx & 31;
             const int gm = block_m + row;
             A_tile[row * 40 + col] = (gm < p.M) ? float16_t(float(buffer_ld1(bottom_blob_data, gm * p.K + k_base + col))) : float16_t(0.0);
         }
 
-        for (int i = 0; i < 4; i++)
+        for (int i = 0; i < 8; i++)
         {
-            const int idx = tid + i * 256;
+            const int idx = tid + i * 128;
             const int row = idx >> 3;
             const int ucol = idx & 7;
             const int gn = block_n + row;
@@ -480,20 +480,20 @@ layout(push_constant) uniform parameter
     int groups_per_row;
 } p;
 
-shared float16_t A_tile[128 * 40];
+shared float16_t A_tile[64 * 40];
 shared float16_t B_tile[128 * 40];
-shared float C_scratch[8 * 256];
+shared float C_scratch[4 * 256];
 
 void main()
 {
     const int tid = int(gl_LocalInvocationID.x);
     const int sg_id = tid >> 5;
     const int lane = tid & 31;
-    const int sg_m = sg_id >> 1; // 0..3 (4 rows of 32 = 128)
+    const int sg_m = sg_id >> 1; // 0..1 (2 rows of 32 = 64)
     const int sg_n = sg_id & 1;  // 0..1 (2 cols of 64 = 128)
 
     const int block_n = int(gl_WorkGroupID.x) * 128;
-    const int block_m = int(gl_WorkGroupID.y) * 128;
+    const int block_m = int(gl_WorkGroupID.y) * 64;
 
     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc00 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc01 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
@@ -512,16 +512,16 @@ void main()
 
         for (int i = 0; i < 16; i++)
         {
-            const int idx = tid + i * 256;
+            const int idx = tid + i * 128;
             const int row = idx >> 5;
             const int col = idx & 31;
             const int gm = block_m + row;
             A_tile[row * 40 + col] = (gm < p.M) ? float16_t(float(buffer_ld1(bottom_blob_data, gm * p.K + k_base + col))) : float16_t(0.0);
         }
 
-        for (int i = 0; i < 2; i++)
+        for (int i = 0; i < 4; i++)
         {
-            const int idx = tid + i * 256;
+            const int idx = tid + i * 128;
             const int row = idx >> 2;
             const int ucol = idx & 3;
             const int gn = block_n + row;
@@ -1093,10 +1093,7 @@ int QuantGemm::create_pipeline(const ncnn::Option& opt)
 
     pipeline_ = new ncnn::Pipeline(vkdev);
     if (use_coopmat_)
-    {
-        const int wg_threads = (qtype_ == kQTypeQ8_0 || qtype_ == kQTypeQ4_1) ? 256 : 128;
-        pipeline_->set_local_size_xyz(wg_threads, 1, 1);
-    }
+        pipeline_->set_local_size_xyz(128, 1, 1);
     else
         pipeline_->set_local_size_xyz(16, 16, 1);
 
@@ -1169,9 +1166,9 @@ int QuantGemm::forward(const ncnn::VkMat& bottom_blob, ncnn::VkMat& top_blob, nc
     {
         if (qtype_ == kQTypeQ8_0 || qtype_ == kQTypeQ4_1)
         {
-            // local_size = (256, 1, 1), each workgroup covers 128x128 -> gx = ceil(N/128), gy = ceil(M/128)
-            dispatcher.w = ((N_ + 127) / 128) * 256;
-            dispatcher.h = (M + 127) / 128;
+            // local_size = (128, 1, 1), each workgroup covers 64x128 -> gx = ceil(N/128), gy = ceil(M/64)
+            dispatcher.w = ((N_ + 127) / 128) * 128;
+            dispatcher.h = (M + 63) / 64;
             dispatcher.c = 1;
         }
         else
