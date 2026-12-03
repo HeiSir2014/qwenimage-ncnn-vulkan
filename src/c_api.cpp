@@ -395,7 +395,7 @@ QI_API int32_t qi_engine_generate(
         const std::string cache_key = (engine->keep_resident && !has_controlnet)
             ? build_edit_cache_key(req, condition_resolution, do_true_cfg)
             : std::string();
-        const bool cache_hit = !cache_key.empty() && engine->edit_pipeline.has_cached_condition(cache_key);
+        const bool cache_hit = !cache_key.empty() && engine->edit_pipeline.prepare_cached_condition(cache_key);
 
         if (cache_hit)
         {

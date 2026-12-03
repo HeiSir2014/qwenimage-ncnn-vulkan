@@ -15,6 +15,7 @@ endif()
 
 set(QWENIMAGE_CORE_SOURCES
     image_io.cpp
+    disk_cache.cpp
     runtime.cpp
     dupup3d.cpp
     avgdown3d.cpp

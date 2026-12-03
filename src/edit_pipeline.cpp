@@ -146,7 +146,105 @@ bool QwenImageEditPipeline::load(const std::string& model_dir, RuntimeConfig con
     paths_ = make_model_paths(model_dir);
     if (!validate_edit_model_paths(paths_, error))
         return false;
+    disk_cache_.configure(model_dir_);
+    auto model_fp = [](const ModelFiles& mf) -> std::string {
+        auto one = [](const std::string& p) -> std::string {
+            std::error_code ec;
+            const auto sz = std::filesystem::file_size(p, ec);
+            const std::string name = std::filesystem::path(p).filename().string();
+            return name + "#" + std::to_string(ec ? 0ULL : static_cast<unsigned long long>(sz));
+        };
+        return one(mf.param) + "|" + one(mf.bin);
+    };
+    vision_fp_ = model_fp(paths_.vision_encoder);
+    vae_fp_ = model_fp(paths_.vae_encoder);
+    text_fp_ = model_fp(paths_.text_encoder_edit);
+    if (disk_cache_.enabled())
+    {
+        log_message(LogLevel::Info, "cache", "disk LRU cache enabled dir=%s", disk_cache_.dir().c_str());
+    }
     loaded_ = true;
+    return true;
+}
+
+bool QwenImageEditPipeline::prepare_cached_condition(const std::string& key)
+{
+    if (key.empty())
+        return false;
+    if (condition_cache_.find(key) != condition_cache_.end())
+        return true;
+    if (!disk_cache_.enabled())
+        return false;
+
+    const std::string disk_key = make_l2_disk_key(key);
+    std::vector<uint8_t> meta;
+    std::vector<ncnn::Mat> mats;
+    if (!disk_cache_.load_entry(DiskCacheKind::EditCondition, disk_key, meta, mats))
+        return false;
+
+    auto reject_corrupt = [&]() -> bool {
+        disk_cache_.remove_entry(DiskCacheKind::EditCondition, disk_key);
+        return false;
+    };
+
+    if (mats.size() != 3 || mats[0].empty() || mats[2].empty() || meta.size() < sizeof(int32_t) * 7)
+        return reject_corrupt();
+
+    size_t off = 0;
+    auto read_i32 = [&](int32_t& v) -> bool {
+        if (off + sizeof(int32_t) > meta.size()) return false;
+        std::memcpy(&v, meta.data() + off, sizeof(int32_t));
+        off += sizeof(int32_t);
+        return true;
+    };
+    int32_t p_tok = 0, np_tok = 0, t_tok = 0, nt_tok = 0, ts_len = 0, nts_len = 0, shp_len = 0;
+    bool ok = read_i32(p_tok) && read_i32(np_tok) && read_i32(t_tok) && read_i32(nt_tok)
+        && read_i32(ts_len) && read_i32(nts_len) && read_i32(shp_len);
+    if (!ok || p_tok <= 0 || t_tok <= 0 || np_tok < 0 || nt_tok < 0
+        || ts_len < 0 || nts_len < 0 || shp_len <= 0 || shp_len > 10)
+    {
+        return reject_corrupt();
+    }
+    const size_t need = off + static_cast<size_t>(ts_len) + static_cast<size_t>(nts_len)
+        + static_cast<size_t>(shp_len) * sizeof(int32_t) * 2;
+    if (need != meta.size())
+        return reject_corrupt();
+
+    CachedEditCondition loaded;
+    loaded.prefix_tokens = p_tok;
+    loaded.negative_prefix_tokens = np_tok;
+    loaded.text_tokens = t_tok;
+    loaded.negative_text_tokens = nt_tok;
+    loaded.text = std::move(mats[0]);
+    loaded.negative_text = std::move(mats[1]);
+    loaded.condition_latents = std::move(mats[2]);
+    loaded.text_slots.assign(meta.begin() + off, meta.begin() + off + ts_len);
+    off += static_cast<size_t>(ts_len);
+    loaded.negative_text_slots.assign(meta.begin() + off, meta.begin() + off + nts_len);
+    off += static_cast<size_t>(nts_len);
+    loaded.image_shapes.resize(static_cast<size_t>(shp_len));
+    for (int32_t si = 0; si < shp_len; si++)
+    {
+        int32_t sh = 0, sw = 0;
+        read_i32(sh);
+        read_i32(sw);
+        if (sh <= 0 || sw <= 0)
+            return reject_corrupt();
+        loaded.image_shapes[si] = {sh, sw};
+    }
+
+    constexpr size_t kMaxEditConditionCache = 8;
+    auto existing_pos = std::find(condition_cache_order_.begin(), condition_cache_order_.end(), key);
+    if (existing_pos != condition_cache_order_.end())
+        condition_cache_order_.erase(existing_pos);
+    while (condition_cache_.size() >= kMaxEditConditionCache && !condition_cache_order_.empty())
+    {
+        condition_cache_.erase(condition_cache_order_.front());
+        condition_cache_order_.pop_front();
+    }
+    condition_cache_[key] = std::move(loaded);
+    condition_cache_order_.push_back(key);
+    last_l2_disk_hit_key_ = key;
     return true;
 }
 
@@ -211,11 +309,38 @@ bool QwenImageEditPipeline::generate(const EditRequest& request, EditTimings* ti
     std::vector<TransformerImageShape> image_shapes;
     ncnn::Mat control_context;
 
-    auto cached_cond_it = (config_.keep_resident && request.use_cached_condition
-                           && !request.cache_key.empty() && request.controlnet_path.empty())
+    const bool can_use_cond_cache = config_.keep_resident && request.use_cached_condition
+        && !request.cache_key.empty() && request.controlnet_path.empty();
+    auto cached_cond_it = can_use_cond_cache
         ? condition_cache_.find(request.cache_key)
         : condition_cache_.end();
-    const bool condition_cache_hit = cached_cond_it != condition_cache_.end();
+    bool condition_cache_hit = cached_cond_it != condition_cache_.end();
+    const char* cond_cache_label = "miss";
+    if (condition_cache_hit)
+    {
+        if (last_l2_disk_hit_key_ == request.cache_key)
+        {
+            cond_cache_label = "disk_hit";
+            last_l2_disk_hit_key_.clear();
+        }
+        else
+        {
+            cond_cache_label = "mem_hit";
+        }
+    }
+    else if (can_use_cond_cache && prepare_cached_condition(request.cache_key))
+    {
+        cached_cond_it = condition_cache_.find(request.cache_key);
+        condition_cache_hit = cached_cond_it != condition_cache_.end();
+        if (condition_cache_hit)
+        {
+            cond_cache_label = "disk_hit";
+            last_l2_disk_hit_key_.clear();
+        }
+    }
+    bool vision_disk_hit = false;
+    int vae_disk_hits = 0;
+    int vae_total_refs = 0;
 
     if (condition_cache_hit)
     {
@@ -379,24 +504,69 @@ bool QwenImageEditPipeline::generate(const EditRequest& request, EditTimings* ti
     if (!get_transformer_weight_size(paths_, transformer_weights, request.controlnet_path, request.lora_path) || !configure_auto_low_vram(config_, request.width, request.height, prefix_tokens, negative_prefix_tokens, transformer_weights, request.controlnet_path.empty()))
         return false;
 
-    if (!models().load_vision_encoder(paths_, config_))
-    {
-        fprintf(stderr, "edit vision encoder graph load failed\n");
-        return false;
-    }
     VisionFeatures vision_features;
     const Clock::time_point vision_begin = Clock::now();
     bool vision_ok = false;
+
+    // L1-A: Prompt-independent Vision Features Disk LRU Cache (keyed by image patch tensors)
+    std::string vis_cache_key;
+    if (disk_cache_.enabled())
     {
-        QwenVisionEncoder vision(*models().vision_encoder, config_);
-        vision_ok = vision.encode(patch, position, vision_cos, vision_sin, request.vision_patch_tokens, vision_features);
+        ContentHasher vh;
+        vh.update_str(vision_fp_);
+        vh.update_pod(request.vision_patch_tokens);
+        vh.update_mat(patch);
+        vh.update_mat(position);
+        vh.update_mat(vision_cos);
+        vh.update_mat(vision_sin);
+        vis_cache_key = vh.hex();
+
+        std::vector<uint8_t> meta;
+        std::vector<ncnn::Mat> mats;
+        if (disk_cache_.load_entry(DiskCacheKind::VisionFeatures, vis_cache_key, meta, mats)
+            && meta.size() == sizeof(int32_t) && mats.size() == 4)
+        {
+            int32_t tok = 0;
+            std::memcpy(&tok, meta.data(), sizeof(int32_t));
+            vision_features.tokens = tok;
+            vision_features.image = mats[0];
+            vision_features.deep0 = mats[1];
+            vision_features.deep1 = mats[2];
+            vision_features.deep2 = mats[3];
+            vision_ok = !vision_features.image.empty();
+            vision_disk_hit = vision_ok;
+        }
     }
-    if (!config_.keep_resident)
-        models().unload_vision_encoder();
+
     if (!vision_ok)
     {
-        fprintf(stderr, "edit vision encoder failed\n");
-        return false;
+        if (!models().load_vision_encoder(paths_, config_))
+        {
+            fprintf(stderr, "edit vision encoder graph load failed\n");
+            return false;
+        }
+        {
+            QwenVisionEncoder vision(*models().vision_encoder, config_);
+            vision_ok = vision.encode(patch, position, vision_cos, vision_sin, request.vision_patch_tokens, vision_features);
+        }
+        if (!config_.keep_resident)
+            models().unload_vision_encoder();
+        if (!vision_ok)
+        {
+            fprintf(stderr, "edit vision encoder failed\n");
+            return false;
+        }
+        if (disk_cache_.enabled() && !vis_cache_key.empty())
+        {
+            std::vector<uint8_t> meta(sizeof(int32_t));
+            const int32_t tok = vision_features.tokens;
+            std::memcpy(meta.data(), &tok, sizeof(int32_t));
+            disk_cache_.save_entry(
+                DiskCacheKind::VisionFeatures,
+                vis_cache_key,
+                meta,
+                {vision_features.image, vision_features.deep0, vision_features.deep1, vision_features.deep2});
+        }
     }
     if (timings) timings->vision_ms = elapsed_ms(vision_begin);
 
@@ -470,50 +640,98 @@ bool QwenImageEditPipeline::generate(const EditRequest& request, EditTimings* ti
             negative_text_slots[i] = negative_full_slots[drop + i];
     }
 
-    if (!models().load_vae_encoder(paths_, config_))
-    {
-        fprintf(stderr, "edit VAE encoder graph load failed\n");
-        return false;
-    }
     condition_latents.create(kLatent, condition_tokens);
     if (condition_latents.empty())
+        return false;
+
+    // L1-B: Per-image VAE Condition Latent Disk LRU Cache (keyed by individual image hash + dims)
+    vae_total_refs = static_cast<int>(rgba_images.size());
+    std::vector<ncnn::Mat> per_image_latents(rgba_images.size());
+    std::vector<std::string> vae_cache_keys(rgba_images.size());
+    bool need_vae_encoder = !request.controlnet_path.empty();
+
+    const Clock::time_point vae_encode_begin = Clock::now();
+    for (size_t i = 0; i < rgba_images.size(); i++)
     {
+        const int image_h = condition_heights[i] / 16;
+        const int image_w = condition_widths[i] / 16;
+        bool hit = false;
+        if (disk_cache_.enabled())
+        {
+            ContentHasher lh;
+            lh.update_str(vae_fp_);
+            lh.update_pod(condition_widths[i]);
+            lh.update_pod(condition_heights[i]);
+            lh.update_mat(rgba_images[i]);
+            vae_cache_keys[i] = lh.hex();
+
+            std::vector<uint8_t> meta;
+            std::vector<ncnn::Mat> mats;
+            if (disk_cache_.load_entry(DiskCacheKind::VaeLatent, vae_cache_keys[i], meta, mats)
+                && mats.size() == 1 && valid_matrix(mats[0], kLatent, image_h * image_w))
+            {
+                per_image_latents[i] = std::move(mats[0]);
+                hit = true;
+                vae_disk_hits++;
+            }
+        }
+        if (!hit)
+            need_vae_encoder = true;
+    }
+
+    bool vae_encode_ok = true;
+    if (need_vae_encoder)
+    {
+        if (!models().load_vae_encoder(paths_, config_))
+        {
+            fprintf(stderr, "edit VAE encoder graph load failed\n");
+            return false;
+        }
+        {
+            QwenVaeEncoder encoder(*models().vae_encoder, config_);
+            for (size_t i = 0; i < rgba_images.size(); i++)
+            {
+                if (!per_image_latents[i].empty())
+                    continue;
+                ncnn::Mat image_latents;
+                if (!encoder.encode(rgba_images[i], image_latents))
+                {
+                    fprintf(stderr, "edit VAE encoder failed for reference image %zu\n", i);
+                    vae_encode_ok = false;
+                    break;
+                }
+                const int image_h = condition_heights[i] / 16;
+                const int image_w = condition_widths[i] / 16;
+                if (!valid_matrix(image_latents, kLatent, image_h * image_w))
+                {
+                    vae_encode_ok = false;
+                    break;
+                }
+                if (disk_cache_.enabled() && !vae_cache_keys[i].empty())
+                {
+                    disk_cache_.save_entry(DiskCacheKind::VaeLatent, vae_cache_keys[i], {}, {image_latents});
+                }
+                per_image_latents[i] = std::move(image_latents);
+            }
+            if (vae_encode_ok && !request.controlnet_path.empty())
+                vae_encode_ok = encode_control_context(encoder, request.control_image_path, request.width, request.height, control_context);
+        }
         if (!config_.keep_resident)
             models().unload_vae_encoder();
-        return false;
     }
-    int condition_offset = 0;
-    const Clock::time_point vae_encode_begin = Clock::now();
-    bool vae_encode_ok = true;
-    {
-        QwenVaeEncoder encoder(*models().vae_encoder, config_);
-        for (size_t i = 0; i < rgba_images.size(); i++)
-        {
-            ncnn::Mat image_latents;
-            if (!encoder.encode(rgba_images[i], image_latents))
-            {
-                fprintf(stderr, "edit VAE encoder failed for reference image %zu\n", i);
-                vae_encode_ok = false;
-                break;
-            }
-            const int image_h = condition_heights[i] / 16;
-            const int image_w = condition_widths[i] / 16;
-            if (!valid_matrix(image_latents, kLatent, image_h * image_w))
-            {
-                vae_encode_ok = false;
-                break;
-            }
-            std::memcpy(condition_latents.row(condition_offset), image_latents.data, (size_t)image_h * image_w * kLatent * sizeof(float));
-            condition_offset += image_h * image_w;
-            image_shapes.push_back({image_h, image_w});
-        }
-        if (vae_encode_ok && !request.controlnet_path.empty())
-            vae_encode_ok = encode_control_context(encoder, request.control_image_path, request.width, request.height, control_context);
-    }
-    if (!config_.keep_resident)
-        models().unload_vae_encoder();
+
     if (!vae_encode_ok)
         return false;
+
+    int condition_offset = 0;
+    for (size_t i = 0; i < rgba_images.size(); i++)
+    {
+        const int image_h = condition_heights[i] / 16;
+        const int image_w = condition_widths[i] / 16;
+        std::memcpy(condition_latents.row(condition_offset), per_image_latents[i].data, (size_t)image_h * image_w * kLatent * sizeof(float));
+        condition_offset += image_h * image_w;
+        image_shapes.push_back({image_h, image_w});
+    }
     if (timings) timings->vae_encoder_ms = elapsed_ms(vae_encode_begin);
 
     int expected_image_slots = 0;
@@ -547,6 +765,35 @@ bool QwenImageEditPipeline::generate(const EditRequest& request, EditTimings* ti
         entry.image_shapes = image_shapes;
         condition_cache_[request.cache_key] = std::move(entry);
         condition_cache_order_.push_back(request.cache_key);
+
+        // Persist L2 Condition entry to Disk LRU Cache
+        if (disk_cache_.enabled())
+        {
+            std::vector<uint8_t> meta;
+            auto push_i32 = [&](int32_t v) {
+                const auto* p = reinterpret_cast<const uint8_t*>(&v);
+                meta.insert(meta.end(), p, p + sizeof(int32_t));
+            };
+            push_i32(prefix_tokens);
+            push_i32(negative_prefix_tokens);
+            push_i32(text_tokens);
+            push_i32(negative_text_tokens);
+            push_i32(static_cast<int32_t>(text_slots.size()));
+            push_i32(static_cast<int32_t>(negative_text_slots.size()));
+            push_i32(static_cast<int32_t>(image_shapes.size()));
+            meta.insert(meta.end(), text_slots.begin(), text_slots.end());
+            meta.insert(meta.end(), negative_text_slots.begin(), negative_text_slots.end());
+            for (const auto& s : image_shapes)
+            {
+                push_i32(s.height);
+                push_i32(s.width);
+            }
+            disk_cache_.save_entry(
+                DiskCacheKind::EditCondition,
+                make_l2_disk_key(request.cache_key),
+                meta,
+                {text, negative_text, condition_latents});
+        }
     }
     }
 
@@ -725,13 +972,16 @@ bool QwenImageEditPipeline::generate(const EditRequest& request, EditTimings* ti
     log_message(
         LogLevel::Info,
         "edit",
-        "size=%dx%d steps=%d batch=%d cfg=%.2f cond_cache=%s prefill_cache=%s prefill_ms=%.1f denoise_ms=%.1f (%.1f ms/step)",
+        "size=%dx%d steps=%d batch=%d cfg=%.2f cond_cache=%s vision_cache=%s vae_cache=%d/%d prefill_cache=%s prefill_ms=%.1f denoise_ms=%.1f (%.1f ms/step)",
         request.width,
         request.height,
         steps,
         request.batch,
         do_true_cfg ? request.guidance_scale : 1.0f,
-        condition_cache_hit ? "hit" : "miss",
+        cond_cache_label,
+        condition_cache_hit ? "skip" : (vision_disk_hit ? "disk_hit" : "miss"),
+        vae_disk_hits,
+        vae_total_refs,
         prefill_cache_hit ? "hit" : "miss",
         prefill_ms,
         denoise_ms,

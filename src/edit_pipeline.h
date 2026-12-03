@@ -10,6 +10,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "disk_cache.h"
 #include "models.h"
 #include "transformer.h"
 
@@ -106,12 +107,20 @@ public:
     }
     bool has_cached_condition(const std::string& key) const
     {
-        return !key.empty() && condition_cache_.find(key) != condition_cache_.end();
+        if (key.empty())
+            return false;
+        if (condition_cache_.find(key) != condition_cache_.end())
+            return true;
+        return disk_cache_.exists(DiskCacheKind::EditCondition, make_l2_disk_key(key));
     }
+    // Verifies and promotes an L2 disk-cached condition into memory before skipping
+    // input preparation. Returns false (and auto-deletes corrupt entries) on failure.
+    bool prepare_cached_condition(const std::string& key);
     void clear_condition_cache()
     {
         condition_cache_.clear();
         condition_cache_order_.clear();
+        last_l2_disk_hit_key_.clear();
         clear_prefill_cache();
     }
     void clear_prefill_cache()
@@ -148,10 +157,25 @@ private:
     QwenModelSet& models() { return *models_ptr_; }
     const QwenModelSet& models() const { return *models_ptr_; }
 
+    std::string make_l2_disk_key(const std::string& cache_key) const
+    {
+        ContentHasher h;
+        h.update_str(text_fp_);
+        h.update_str(vision_fp_);
+        h.update_str(vae_fp_);
+        h.update_str(cache_key);
+        return h.hex();
+    }
+
     std::string model_dir_;
     bool turbo_ = false;
     RuntimeConfig config_;
     ModelPaths paths_;
+    DiskLruCache disk_cache_;
+    std::string vision_fp_;
+    std::string vae_fp_;
+    std::string text_fp_;
+    std::string last_l2_disk_hit_key_;
     std::shared_ptr<QwenModelSet> models_ptr_ = std::make_shared<QwenModelSet>();
     std::unordered_map<std::string, CachedEditCondition> condition_cache_;
     std::deque<std::string> condition_cache_order_;
