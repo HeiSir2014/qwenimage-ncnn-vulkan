@@ -146,7 +146,7 @@ void main()
     if (gy < p.M && gx < p.N)
     {
         const int out_idx = q * p.out_cstep + z * (p.M * p.N) + gy * p.N + gx;
-        buffer_st1(top_data, out_idx, sum);
+        buffer_st1(top_data, out_idx, afp(sum));
     }
 }
 )glsl";
@@ -461,7 +461,7 @@ void main()
         for (int c_im = 0; c_im < p.in_c; c_im++)
         {
             const int col_idx = (c_im * kernel_size + kj) * p.cur_n + pi;
-            buffer_st1(col_data, col_idx, 0.0);
+            buffer_st1(col_data, col_idx, afp(0.0));
         }
         return;
     }
@@ -501,7 +501,7 @@ void main()
         if (v4_ok) val += w4 * float(buffer_ld1(bottom_data, base + off4));
 
         const int col_idx = (c_im * kernel_size + kj) * p.cur_n + pi;
-        buffer_st1(col_data, col_idx, val);
+        buffer_st1(col_data, col_idx, afp(val));
     }
 }
 )glsl";
@@ -596,7 +596,7 @@ void main()
         else if (p.activation_type == 6)
             sum = sum * clamp(sum * p.act_p0 + p.act_p1, 0.0, 1.0);
 
-        buffer_st1(top_data, oc * p.out_cstep + p.n0 + pi, sum);
+        buffer_st1(top_data, oc * p.out_cstep + p.n0 + pi, afp(sum));
     }
 }
 )glsl";
