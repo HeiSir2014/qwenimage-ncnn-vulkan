@@ -416,11 +416,15 @@ bool QwenImageEditPipeline::generate(const EditRequest& request, EditTimings* ti
     // Release any previous edit prefix KV cache before loading the 5GB text encoder
     // so 16GB cards never hold text_encoder + transformer + old KV cache simultaneously.
     clear_prefill_cache();
-    // On <=12GB cards (<14 GiB budget), also release resident transformer before loading
-    // edit text_encoder into VRAM so multimodal encoding runs at full GDDR6 speed (~3s vs ~78s).
-    // >=16GB cards (e.g. RTX 4070 Ti SUPER) keep transformer resident without reloading.
-    if (config_.gpu_memory_budget < (14ULL * 1024 * 1024 * 1024))
+    // On <=12GB cards (<14 GiB budget) or ControlNet edits (transformer+controlnet ~7.3GB),
+    // release resident transformer/vision/vae before loading edit text_encoder into VRAM so
+    // multimodal encoding never OOMs or spills to host RAM.
+    if (!request.controlnet_path.empty() || config_.gpu_memory_budget < (14ULL * 1024 * 1024 * 1024))
+    {
         models().unload_transformer();
+        models().unload_vision_encoder();
+        models().unload_vae_decoder();
+    }
     if (!models().load_text_encoder(paths_, config_, true))
     {
         fprintf(stderr, "edit text encoder graph load failed\n");
