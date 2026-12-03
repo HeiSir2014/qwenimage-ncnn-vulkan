@@ -11,6 +11,19 @@
 
 namespace qwenimage {
 
+enum class LogLevel : int32_t
+{
+    Debug = 0,
+    Info = 1,
+    Warn = 2,
+    Error = 3,
+};
+
+using LogSinkFn = void (*)(int32_t level, const char* tag, const char* message, void* user_data);
+
+void set_log_sink(LogSinkFn cb, void* user_data);
+void log_message(LogLevel level, const char* tag, const char* fmt, ...);
+
 enum class ModelStage
 {
     TokenizerEmbedding,

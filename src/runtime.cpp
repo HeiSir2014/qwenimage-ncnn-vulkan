@@ -7,13 +7,54 @@
 #include "quant_gemm.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cstdarg>
 #include <cstdio>
 #include <cstdint>
 #include <climits>
 #include <filesystem>
 #include <limits>
+#include <mutex>
 
 namespace qwenimage {
+
+namespace {
+std::mutex g_log_mutex;
+LogSinkFn g_log_sink = nullptr;
+void* g_log_user_data = nullptr;
+} // namespace
+
+void set_log_sink(LogSinkFn cb, void* user_data)
+{
+    std::lock_guard<std::mutex> lock(g_log_mutex);
+    g_log_sink = cb;
+    g_log_user_data = user_data;
+}
+
+void log_message(LogLevel level, const char* tag, const char* fmt, ...)
+{
+    char buf[1024];
+    va_list args;
+    va_start(args, fmt);
+    std::vsnprintf(buf, sizeof(buf), fmt, args);
+    va_end(args);
+
+    LogSinkFn sink = nullptr;
+    void* ud = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_log_mutex);
+        sink = g_log_sink;
+        ud = g_log_user_data;
+    }
+    if (sink)
+    {
+        sink(static_cast<int32_t>(level), tag ? tag : "engine", buf, ud);
+    }
+    else
+    {
+        std::fprintf(stderr, "[%s] %s\n", tag ? tag : "engine", buf);
+    }
+}
 
 RuntimeConfig normalize_runtime_config(RuntimeConfig config)
 {
@@ -77,11 +118,20 @@ bool select_transformer_memory(RuntimeConfig& config, uint64_t budget, bool sepa
 
     const bool host_weights_fit = config.low_vram != 0 && required(true, false) <= budget;
     const bool host_cache_fit = required(config.use_weights_in_host_memory, true) <= budget;
-    if (host_weights_fit && (!host_cache_fit || weights < prefix_cache))
+    // Prefer keeping transformer weights resident in VRAM and spilling only the
+    // prefix KV cache to host memory when tight.  Evicting transformer weights
+    // forces a full model reload on resident engines and makes every GEMM PCIe-bound.
+    if (host_cache_fit)
+    {
+        config.use_kvcache_in_host_memory = true;
+    }
+    else if (host_weights_fit)
+    {
         config.use_weights_in_host_memory = true;
+    }
     else
     {
-        if (!host_cache_fit && config.low_vram != 0)
+        if (config.low_vram != 0)
             config.use_weights_in_host_memory = true;
         config.use_kvcache_in_host_memory = true;
     }
@@ -133,14 +183,24 @@ bool configure_auto_low_vram(RuntimeConfig& config, int width, int height, int p
     uint64_t selected = 0;
     const bool fits = select_transformer_memory(config, budget, has_separate_host_heap(vkdev), transformer_weights, prefix_cache, upload_cache, workspace, selected);
     auto megabytes = [&](uint64_t bytes) { return (unsigned long long)(bytes / mib + (bytes % mib != 0)); };
-    fprintf(stderr, "low_vram = %d (heap=%llu MB, estimated transformer=%llu MB, prefix cache=%llu MB)\n", config.use_weights_in_host_memory ? 1 : 0, megabytes(budget), megabytes(estimate), megabytes(prefix_cache));
-    if (use_prefix_cache)
-        fprintf(stderr, "transformer prefix cache = %s (estimated working memory=%llu MB)\n", config.use_kvcache_in_host_memory ? "host" : "gpu", megabytes(selected));
-    else
-        fprintf(stderr, "transformer prefix cache = disabled (ControlNet graph, estimated working memory=%llu MB)\n", megabytes(selected));
+    log_message(
+        LogLevel::Info,
+        "vram",
+        "low_vram=%d heap=%lluMB est_transformer=%lluMB prefix_cache=%lluMB kv_loc=%s working=%lluMB",
+        config.use_weights_in_host_memory ? 1 : 0,
+        megabytes(budget),
+        megabytes(estimate),
+        megabytes(prefix_cache),
+        use_prefix_cache ? (config.use_kvcache_in_host_memory ? "host" : "gpu") : "disabled",
+        megabytes(selected));
     if (!fits)
     {
-        fprintf(stderr, "insufficient Vulkan memory for transformer: estimated %llu MB, budget %llu MB; reduce output size or reference image count/size\n", megabytes(selected), megabytes(budget));
+        log_message(
+            LogLevel::Error,
+            "vram",
+            "insufficient Vulkan memory for transformer: estimated %llu MB, budget %llu MB",
+            megabytes(selected),
+            megabytes(budget));
         return false;
     }
 #endif
@@ -202,8 +262,17 @@ bool load_net(ncnn::Net& net, const ModelFiles& files, const RuntimeConfig& conf
             return false;
         const uint64_t mib = 1024 * 1024;
         const uint64_t reserve = 384 * mib;
+        // When keep_resident is enabled on discrete GPUs (separate host heap), reserve 8 GiB
+        // of device VRAM for DiT Transformer + VAE Decoder so <=12GB GPUs automatically keep
+        // TextEncoder/VisionEncoder resident in System RAM (0 MB VRAM, zero disk reload, zero
+        // WDDM PCIe eviction during denoising), while >=16GB GPUs keep everything in VRAM.
+        const uint64_t resident_vram_reserve =
+            (config.keep_resident && has_separate_host_heap(vkdev)
+             && (stage == ModelStage::TextEncoder || stage == ModelStage::VisionEncoder))
+                ? (8192ULL * mib)
+                : reserve;
         const uint64_t budget = get_gpu_memory_budget(config, vkdev);
-        if (config.low_vram < 0 && (weights > budget || reserve > budget - weights))
+        if (config.low_vram < 0 && (weights > budget || resident_vram_reserve > budget - weights))
             net.opt.use_weights_in_host_memory = true;
         const uint64_t resident_weights = net.opt.use_weights_in_host_memory && has_separate_host_heap(vkdev) ? 0 : weights;
         if (resident_weights > budget || reserve > budget - resident_weights)

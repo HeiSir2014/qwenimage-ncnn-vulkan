@@ -68,16 +68,41 @@ bool crop_mat(const ncnn::Mat& source, int top, int bottom, int left, int right,
 uint64_t get_available_vae_memory(const ncnn::Net& net, const RuntimeConfig& config, bool encoder = false)
 {
     const ncnn::VulkanDevice* vkdev = net.vulkan_device();
+    if (config.keep_resident && vkdev->info.support_VK_EXT_memory_budget() && ncnn::vkGetPhysicalDeviceMemoryProperties2KHR)
+    {
+        const VkPhysicalDeviceMemoryProperties& mem_props = vkdev->info.physicalDeviceMemoryProperties();
+        VkPhysicalDeviceMemoryBudgetPropertiesEXT budget_props = {};
+        budget_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT;
+        VkPhysicalDeviceMemoryProperties2KHR props2 = {};
+        props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2_KHR;
+        props2.pNext = &budget_props;
+        ncnn::vkGetPhysicalDeviceMemoryProperties2KHR(vkdev->info.physical_device(), &props2);
+
+        uint64_t max_device_local_size = 0;
+        uint32_t heap_idx = 0;
+        for (uint32_t i = 0; i < mem_props.memoryHeapCount; i++)
+        {
+            if ((mem_props.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+                && mem_props.memoryHeaps[i].size > max_device_local_size)
+            {
+                max_device_local_size = mem_props.memoryHeaps[i].size;
+                heap_idx = i;
+            }
+        }
+        const uint64_t live_free = budget_props.heapBudget[heap_idx] > budget_props.heapUsage[heap_idx]
+            ? (budget_props.heapBudget[heap_idx] - budget_props.heapUsage[heap_idx])
+            : 0;
+        // Leave 256 MiB safety margin for driver / swapchain headroom
+        const uint64_t margin = 256ull * 1024 * 1024;
+        return live_free > margin ? (live_free - margin) : 0;
+    }
+
     const uint64_t budget = get_gpu_memory_budget(config, vkdev);
-    // heap budget includes this process, so subtract its estimated resident vae weights
-    // measured bf16 encoder weights use 154 mib and decoder weights use 494 mib
-    // host weights on a shared heap still count against the same budget
     const uint64_t weights = !net.opt.use_weights_in_host_memory || !has_separate_host_heap(vkdev) ? (encoder ? 160ull : 512ull) * 1024 * 1024 : 0;
     uint64_t avail = budget > weights ? budget - weights : 0;
     if (config.keep_resident)
     {
-        // Text encoder + transformer remain resident in VRAM (~10-11 GB on Dynamic Q4),
-        // so cap VAE tile workspace budget to 2.5 GiB to tile 1920x1080/2048x2048 safely without OOM.
+        // Fallback cap when VK_EXT_memory_budget is unavailable
         const uint64_t resident_vae_cap = 2560ull * 1024 * 1024;
         if (avail > resident_vae_cap)
             avail = resident_vae_cap;

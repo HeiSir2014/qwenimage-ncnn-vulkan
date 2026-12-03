@@ -3,6 +3,7 @@
 #include "models.h"
 #include "quant_gemm.h"
 
+#include <chrono>
 #include <filesystem>
 #include <cctype>
 #include <cstdio>
@@ -414,12 +415,20 @@ bool QwenModelSet::load_text_encoder(const ModelPaths& paths, const RuntimeConfi
     const ModelFiles& text_files = edit_mode
         && valid_file_pair(paths.text_encoder_edit)
         ? paths.text_encoder_edit : paths.text_encoder;
-    if (config.keep_resident && text_encoder && cached_text_bin_ == text_files.bin)
+    if (config.keep_resident && text_encoder && cached_text_bin_ == text_files.bin
+        && (!edit_mode || !text_encoder->opt.use_weights_in_host_memory))
         return true;
 
+    const auto t0 = std::chrono::steady_clock::now();
     unload_text_encoder();
     text_encoder.reset(new ncnn::Net());
-    if (!load_net(*text_encoder, text_files, config, ModelStage::TextEncoder))
+    // In multimodal edit mode (~1000-2000 tokens), prefer Device VRAM for text_encoder
+    // (edit_pipeline unloads it immediately after encoding on <18GB cards) so 12GB GPUs
+    // avoid slow PCIe streaming over long sequences while T2I stays host-backed.
+    RuntimeConfig load_cfg = config;
+    if (edit_mode)
+        load_cfg.keep_resident = false;
+    if (!load_net(*text_encoder, text_files, load_cfg, ModelStage::TextEncoder))
     {
         unload_text_encoder();
         return false;
@@ -428,6 +437,9 @@ bool QwenModelSet::load_text_encoder(const ModelPaths& paths, const RuntimeConfi
     set_stage_vkallocators(*text_encoder, text_encoder_blob_vkallocator, text_encoder_staging_vkallocator);
 #endif
     cached_text_bin_ = text_files.bin;
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    log_message(LogLevel::Info, "model", "load text_encoder ms=%.1f edit=%d weights=%s",
+                ms, edit_mode ? 1 : 0, text_encoder->opt.use_weights_in_host_memory ? "host" : "vram");
     return true;
 }
 
@@ -435,6 +447,7 @@ bool QwenModelSet::load_vision_encoder(const ModelPaths& paths, const RuntimeCon
 {
     if (config.keep_resident && vision_encoder)
         return true;
+    const auto t0 = std::chrono::steady_clock::now();
     unload_vision_encoder();
     vision_encoder.reset(new ncnn::Net());
     if (!load_net(*vision_encoder, paths.vision_encoder, config,
@@ -446,6 +459,8 @@ bool QwenModelSet::load_vision_encoder(const ModelPaths& paths, const RuntimeCon
 #if NCNN_VULKAN
     set_stage_vkallocators(*vision_encoder, vision_encoder_blob_vkallocator, vision_encoder_staging_vkallocator);
 #endif
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    log_message(LogLevel::Info, "model", "load vision_encoder ms=%.1f", ms);
     return true;
 }
 
@@ -453,6 +468,7 @@ bool QwenModelSet::load_vae_encoder(const ModelPaths& paths, const RuntimeConfig
 {
     if (config.keep_resident && vae_encoder)
         return true;
+    const auto t0 = std::chrono::steady_clock::now();
     unload_vae_encoder();
     vae_encoder.reset(new ncnn::Net());
     if (!load_net(*vae_encoder, paths.vae_encoder, config,
@@ -461,6 +477,8 @@ bool QwenModelSet::load_vae_encoder(const ModelPaths& paths, const RuntimeConfig
         unload_vae_encoder();
         return false;
     }
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    log_message(LogLevel::Info, "model", "load vae_encoder ms=%.1f", ms);
     return true;
 }
 
@@ -468,6 +486,7 @@ bool QwenModelSet::load_vae_decoder(const ModelPaths& paths, const RuntimeConfig
 {
     if (config.keep_resident && vae_decoder)
         return true;
+    const auto t0 = std::chrono::steady_clock::now();
     unload_vae_decoder();
     vae_decoder.reset(new ncnn::Net());
     if (!load_net(*vae_decoder, paths.vae_decoder, config,
@@ -476,6 +495,8 @@ bool QwenModelSet::load_vae_decoder(const ModelPaths& paths, const RuntimeConfig
         unload_vae_decoder();
         return false;
     }
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    log_message(LogLevel::Info, "model", "load vae_decoder ms=%.1f", ms);
     return true;
 }
 
@@ -488,6 +509,7 @@ bool QwenModelSet::load_transformer(const ModelPaths& paths, const RuntimeConfig
         && cached_transformer_key_ == key)
         return true;
 
+    const auto t0 = std::chrono::steady_clock::now();
     unload_transformer();
     if (!lora_path.empty())
     {
@@ -506,6 +528,7 @@ bool QwenModelSet::load_transformer(const ModelPaths& paths, const RuntimeConfig
         transformer_controlnet.reset(new ncnn::Net());
         transformer_controlnet->opt = make_ncnn_option(transformer_config, ModelStage::Transformer);
         transformer_controlnet->opt.lightmode = true;
+        register_quant_gemm_layer(*transformer_controlnet);
         std::string controlnet_bin = controlnet_path;
         const std::string suffix = ".param";
         if (controlnet_bin.size() < suffix.size()
@@ -583,6 +606,14 @@ bool QwenModelSet::load_transformer(const ModelPaths& paths, const RuntimeConfig
         set_stage_vkallocators(*transformer_controlnet, transformer_blob_vkallocator, transformer_staging_vkallocator);
 #endif
     cached_transformer_key_ = key;
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    log_message(
+        LogLevel::Info,
+        "model",
+        "load transformer ms=%.1f weights=%s lora=%s",
+        ms,
+        config.use_weights_in_host_memory ? "host" : "vram",
+        lora_path.empty() ? "none" : "active");
     return true;
 }
 

@@ -378,7 +378,18 @@ namespace {
 void png_vec_write_cb(png_structp png_ptr, png_bytep data, png_size_t length)
 {
     auto* out = static_cast<std::vector<uint8_t>*>(png_get_io_ptr(png_ptr));
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+    try
+    {
+        out->insert(out->end(), data, data + length);
+    }
+    catch (...)
+    {
+        png_error(png_ptr, "out of memory while encoding PNG");
+    }
+#else
     out->insert(out->end(), data, data + length);
+#endif
 }
 
 void png_vec_flush_cb(png_structp) {}
@@ -386,6 +397,10 @@ void png_vec_flush_cb(png_structp) {}
 bool encode_png_memory(int width, int height, int channels, const unsigned char* pixels, std::vector<uint8_t>& out)
 {
     out.clear();
+    std::vector<png_bytep> row_ptrs((size_t)height);
+    for (int y = 0; y < height; y++)
+        row_ptrs[(size_t)y] = const_cast<png_bytep>(pixels + (size_t)y * width * channels);
+
     png_structp png_ptr = png_create_write_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
     if (!png_ptr)
         return false;
@@ -406,24 +421,43 @@ bool encode_png_memory(int width, int height, int channels, const unsigned char*
                  channels == 4 ? PNG_COLOR_TYPE_RGBA : PNG_COLOR_TYPE_RGB,
                  PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_BASE, PNG_FILTER_TYPE_BASE);
     png_write_info(png_ptr, info_ptr);
-    std::vector<png_bytep> row_ptrs((size_t)height);
-    for (int y = 0; y < height; y++)
-        row_ptrs[(size_t)y] = const_cast<png_bytep>(pixels + (size_t)y * width * channels);
     png_write_image(png_ptr, row_ptrs.data());
     png_write_end(png_ptr, nullptr);
     png_destroy_write_struct(&png_ptr, &info_ptr);
     return !out.empty();
 }
 
+struct JpegMemErrorMgr
+{
+    jpeg_error_mgr pub;
+    jmp_buf setjmp_buffer;
+};
+
+void jpeg_mem_error_exit(j_common_ptr cinfo)
+{
+    auto* err = reinterpret_cast<JpegMemErrorMgr*>(cinfo->err);
+    longjmp(err->setjmp_buffer, 1);
+}
+
 bool encode_jpeg_memory(int width, int height, const unsigned char* rgb, std::vector<uint8_t>& out)
 {
     out.clear();
     jpeg_compress_struct cinfo;
-    jpeg_error_mgr jerr;
-    cinfo.err = jpeg_std_error(&jerr);
-    jpeg_create_compress(&cinfo);
+    JpegMemErrorMgr jerr;
     unsigned char* mem = nullptr;
     unsigned long mem_size = 0;
+
+    cinfo.err = jpeg_std_error(&jerr.pub);
+    jerr.pub.error_exit = jpeg_mem_error_exit;
+    if (setjmp(jerr.setjmp_buffer))
+    {
+        jpeg_destroy_compress(&cinfo);
+        if (mem) std::free(mem);
+        out.clear();
+        return false;
+    }
+
+    jpeg_create_compress(&cinfo);
     jpeg_mem_dest(&cinfo, &mem, &mem_size);
     cinfo.image_width = (JDIMENSION)width;
     cinfo.image_height = (JDIMENSION)height;

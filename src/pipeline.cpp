@@ -71,7 +71,10 @@ bool make_tokenizer(const std::string& root, QwenBpeTokenizer& tokenizer)
 }
 bool QwenImagePipeline::load(const std::string& model_dir, RuntimeConfig config, std::string* error)
 {
-    models_.unload_all();
+    if (models_ptr_.use_count() == 1)
+        models().unload_all();
+    clear_text_cache();
+    tokenizer_.reset();
     loaded_ = false;
     config_ = normalize_runtime_config(config);
     model_dir_ = model_dir;
@@ -79,6 +82,19 @@ bool QwenImagePipeline::load(const std::string& model_dir, RuntimeConfig config,
     paths_ = make_model_paths(model_dir);
     if (!validate_model_paths(paths_, error))
         return false;
+
+    auto tok = std::make_unique<QwenBpeTokenizer>(QwenBpeTokenizer::LoadFromFiles(paths_.processor_vocab, paths_.processor_merges, SpecialTokensConfig(), false, false, true));
+    if (tok->vocab_size() > 0)
+    {
+        const char* specials[] = {
+            "<|endoftext|>", "<|im_start|>", "<|im_end|>",
+            "<|vision_start|>", "<|vision_end|>", "<|image_pad|>",
+            "<|video_pad|>", "<|vision_pad|>",
+        };
+        for (const char* token : specials)
+            tok->AddAdditionalSpecialToken(token, true);
+        tokenizer_ = std::move(tok);
+    }
 
     // Qwen-Image-2.1 has one dynamic ncnn package.  The runtime graph
     // contract is intentionally kept in code so the model folder contains
@@ -129,8 +145,8 @@ bool QwenImagePipeline::generate(const GenerateRequest& request, GenerateTimings
     const int latent_width = width / 16;
     const int latent_height = height / 16;
     if (!config_.keep_resident)
-        models_.unload_all();
-    if (!models_.has_loaded_models())
+        models().unload_all();
+    if (!models().has_loaded_models())
     {
         if (!initialize_memory_budget(config_))
             return false;
@@ -149,15 +165,20 @@ bool QwenImagePipeline::generate(const GenerateRequest& request, GenerateTimings
                 first.c_str(), second.c_str(), third.c_str());
     }
 
-    QwenBpeTokenizer tokenizer = QwenBpeTokenizer::LoadFromFiles(paths_.processor_vocab, paths_.processor_merges, SpecialTokensConfig(), false, false, true);
-    if (tokenizer.vocab_size() == 0) return false;
-    const char* specials[] = {
-        "<|endoftext|>", "<|im_start|>", "<|im_end|>",
-        "<|vision_start|>", "<|vision_end|>", "<|image_pad|>",
-        "<|video_pad|>", "<|vision_pad|>",
-    };
-    for (const char* token : specials)
-        tokenizer.AddAdditionalSpecialToken(token, true);
+    if (!tokenizer_)
+    {
+        auto tok = std::make_unique<QwenBpeTokenizer>(QwenBpeTokenizer::LoadFromFiles(paths_.processor_vocab, paths_.processor_merges, SpecialTokensConfig(), false, false, true));
+        if (tok->vocab_size() == 0) return false;
+        const char* specials[] = {
+            "<|endoftext|>", "<|im_start|>", "<|im_end|>",
+            "<|vision_start|>", "<|vision_end|>", "<|image_pad|>",
+            "<|video_pad|>", "<|vision_pad|>",
+        };
+        for (const char* token : specials)
+            tok->AddAdditionalSpecialToken(token, true);
+        tokenizer_ = std::move(tok);
+    }
+    QwenBpeTokenizer& tokenizer = *tokenizer_;
 
     auto format_prompt = [](const std::string& value) {
         return std::string("<|im_start|>system\nComprehend and analyze the provided prompt.<|im_end|>\n<|im_start|>user\n") + value + "<|im_end|>\n<|im_start|>assistant\n";
@@ -183,7 +204,7 @@ bool QwenImagePipeline::generate(const GenerateRequest& request, GenerateTimings
         std::copy(actual_ids.begin(), actual_ids.end(), ids);
         std::fill(ids + actual_ids.size(), ids + encoder_ids.w, pad_token_id_);
 
-        QwenTextEncoder text_encoder(models_, config_);
+        QwenTextEncoder text_encoder(models(), config_);
         return text_encoder.encode(encoder_ids, (int)actual_ids.size(), text_config_, embeds, valid_tokens);
     };
 
@@ -196,37 +217,101 @@ bool QwenImagePipeline::generate(const GenerateRequest& request, GenerateTimings
     if (do_true_cfg)
         fprintf(stderr, "true_cfg_scale = %g\n", request.guidance_scale);
 
-    const std::vector<int> positive_ids = tokenizer.encode(format_prompt(request.prompt));
-    const std::vector<int> negative_ids = do_true_cfg ? tokenizer.encode(format_prompt(request.negative_prompt)) : std::vector<int>();
-    if (positive_ids.size() <= (size_t)drop_system_tokens_ || positive_ids.size() > INT_MAX || (do_true_cfg && (negative_ids.size() <= (size_t)drop_system_tokens_ || negative_ids.size() > INT_MAX)))
-        return false;
-    const int prefix_tokens = text_config_.dynamic_sequence ? (int)positive_ids.size() - drop_system_tokens_ : text_tokens_;
-    const int negative_prefix_tokens = do_true_cfg ? (text_config_.dynamic_sequence ? (int)negative_ids.size() - drop_system_tokens_ : text_tokens_) : 0;
+    const std::string text_cache_key = config_.keep_resident
+        ? (request.prompt + "\x1f" + (do_true_cfg ? request.negative_prompt : std::string()) + "\x1f" + (do_true_cfg ? "1" : "0"))
+        : std::string();
+    auto cached_it = !text_cache_key.empty() ? text_cache_.find(text_cache_key) : text_cache_.end();
+    const bool text_cache_hit = cached_it != text_cache_.end();
+
+    std::vector<int> positive_ids;
+    std::vector<int> negative_ids;
+    int prefix_tokens = 0;
+    int negative_prefix_tokens = 0;
+    if (text_cache_hit)
+    {
+        prefix_tokens = text_config_.dynamic_sequence ? cached_it->second.valid_output_tokens : text_tokens_;
+        negative_prefix_tokens = do_true_cfg
+            ? (text_config_.dynamic_sequence ? cached_it->second.negative_valid_output_tokens : text_tokens_)
+            : 0;
+    }
+    else
+    {
+        positive_ids = tokenizer.encode(format_prompt(request.prompt));
+        negative_ids = do_true_cfg ? tokenizer.encode(format_prompt(request.negative_prompt)) : std::vector<int>();
+        if (positive_ids.size() <= (size_t)drop_system_tokens_ || positive_ids.size() > INT_MAX || (do_true_cfg && (negative_ids.size() <= (size_t)drop_system_tokens_ || negative_ids.size() > INT_MAX)))
+            return false;
+        prefix_tokens = text_config_.dynamic_sequence ? (int)positive_ids.size() - drop_system_tokens_ : text_tokens_;
+        negative_prefix_tokens = do_true_cfg ? (text_config_.dynamic_sequence ? (int)negative_ids.size() - drop_system_tokens_ : text_tokens_) : 0;
+    }
     uint64_t transformer_weights = 0;
     if (!get_transformer_weight_size(paths_, transformer_weights, request.controlnet_path, request.lora_path) || !configure_auto_low_vram(config_, width, height, prefix_tokens, negative_prefix_tokens, transformer_weights, request.controlnet_path.empty()))
         return false;
 
-    if (!models_.load_text_encoder(paths_, config_))
+    const auto is_cancelled = [&]() -> bool {
+        return request.cancel_flag && request.cancel_flag->load(std::memory_order_acquire);
+    };
+    if (is_cancelled())
     {
-        fprintf(stderr, "pipeline text encoder graph load failed\n");
+        log_message(LogLevel::Info, "t2i", "cancelled before text encoding");
         return false;
     }
+
     ncnn::Mat text_embeds;
     ncnn::Mat negative_text_embeds;
     int valid_output_tokens = 0;
     int negative_valid_output_tokens = 0;
     const Clock::time_point text_begin = Clock::now();
-    bool text_ok = encode_prompt(positive_ids, text_embeds, valid_output_tokens);
-    if (text_ok && do_true_cfg)
-        text_ok = encode_prompt(negative_ids, negative_text_embeds, negative_valid_output_tokens);
-    if (!config_.keep_resident)
-        models_.unload_text_encoder();
-    if (!text_ok)
+    if (text_cache_hit)
     {
-        fprintf(stderr, "pipeline text encoding failed\n");
-        return false;
+        text_embeds = cached_it->second.text_embeds;
+        negative_text_embeds = cached_it->second.negative_text_embeds;
+        valid_output_tokens = cached_it->second.valid_output_tokens;
+        negative_valid_output_tokens = cached_it->second.negative_valid_output_tokens;
+        if (timings) timings->text_encoder_ms = 0.0;
     }
-    if (timings) timings->text_encoder_ms = ms_since(text_begin);
+    else
+    {
+        if (!models().load_text_encoder(paths_, config_))
+        {
+            fprintf(stderr, "pipeline text encoder graph load failed\n");
+            return false;
+        }
+        const Clock::time_point encode_begin = Clock::now();
+        bool text_ok = encode_prompt(positive_ids, text_embeds, valid_output_tokens);
+        if (text_ok && do_true_cfg)
+            text_ok = encode_prompt(negative_ids, negative_text_embeds, negative_valid_output_tokens);
+        // Keep text_encoder resident for standard T2I sizes (<= 1.2M px) on 16GB cards;
+        // only unload on large outputs or CFG where transformer + text_encoder would exceed VRAM.
+        const bool t2i_tight_vram = config_.gpu_memory_budget < (18ULL * 1024 * 1024 * 1024)
+            && (image_tokens > 4608 || do_true_cfg);
+        if (!config_.keep_resident || t2i_tight_vram)
+            models().unload_text_encoder();
+        if (!text_ok)
+        {
+            log_message(LogLevel::Error, "t2i", "text encoding failed");
+            return false;
+        }
+        if (timings) timings->text_encoder_ms = ms_since(encode_begin);
+        if (!text_cache_key.empty())
+        {
+            constexpr size_t kMaxTextCache = 16;
+            auto existing_pos = std::find(text_cache_order_.begin(), text_cache_order_.end(), text_cache_key);
+            if (existing_pos != text_cache_order_.end())
+                text_cache_order_.erase(existing_pos);
+            while (text_cache_.size() >= kMaxTextCache && !text_cache_order_.empty())
+            {
+                text_cache_.erase(text_cache_order_.front());
+                text_cache_order_.pop_front();
+            }
+            CachedTextCondition entry;
+            entry.text_embeds = text_embeds;
+            entry.negative_text_embeds = negative_text_embeds;
+            entry.valid_output_tokens = valid_output_tokens;
+            entry.negative_valid_output_tokens = negative_valid_output_tokens;
+            text_cache_[text_cache_key] = std::move(entry);
+            text_cache_order_.push_back(text_cache_key);
+        }
+    }
     if (!request.dump_prefix.empty())
     {
         write_f32(request.dump_prefix + ".text.f32", text_embeds);
@@ -287,42 +372,49 @@ bool QwenImagePipeline::generate(const GenerateRequest& request, GenerateTimings
     ncnn::Mat control_context;
     if (!request.controlnet_path.empty())
     {
-        if (!models_.load_vae_encoder(paths_, config_))
+        if (!models().load_vae_encoder(paths_, config_))
         {
             fprintf(stderr, "pipeline ControlNet VAE encoder graph load failed\n");
             return false;
         }
         bool control_ok = false;
         {
-            QwenVaeEncoder encoder(*models_.vae_encoder, config_);
+            QwenVaeEncoder encoder(*models().vae_encoder, config_);
             control_ok = encode_control_context(encoder, request.control_image_path, width, height, control_context);
         }
-        models_.unload_vae_encoder();
+        if (!config_.keep_resident)
+            models().unload_vae_encoder();
         if (!control_ok)
             return false;
     }
 
-    if (!models_.load_transformer(paths_, config_, request.lora_path, request.lora_scale, request.controlnet_path, request.control_scale))
+    if (is_cancelled())
+    {
+        log_message(LogLevel::Info, "t2i", "cancelled before transformer");
+        return false;
+    }
+
+    if (!models().load_transformer(paths_, config_, request.lora_path, request.lora_scale, request.controlnet_path, request.control_scale))
     {
         fprintf(stderr, "pipeline transformer graph load failed\n");
         return false;
     }
 
     std::vector<float> sigmas;
-    if (models_.transformer_lora && models_.transformer_lora->has_pdd_output())
+    if (models().transformer_lora && models().transformer_lora->has_pdd_output())
     {
-        if (steps != models_.transformer_lora->required_steps())
+        if (steps != models().transformer_lora->required_steps())
         {
-            fprintf(stderr, "PDD LoRA requires exactly %d steps\n", models_.transformer_lora->required_steps());
+            fprintf(stderr, "PDD LoRA requires exactly %d steps\n", models().transformer_lora->required_steps());
             if (config_.keep_resident)
-        models_.clear_transformer_workspace();
-    else
-        models_.unload_transformer();
+                models().clear_transformer_workspace();
+            else
+                models().unload_transformer();
             return false;
         }
         sigmas.resize(steps + 1);
         for (int i = 0; i <= steps; i++)
-            sigmas[i] = models_.transformer_lora->sigma(i);
+            sigmas[i] = models().transformer_lora->sigma(i);
     }
     else if (turbo_)
         sigmas = QwenScheduler::make_turbo_sigmas();
@@ -332,8 +424,8 @@ bool QwenImagePipeline::generate(const GenerateRequest& request, GenerateTimings
     const Clock::time_point transformer_begin = Clock::now();
     bool transformer_ok = true;
     {
-        QwenTransformer positive_transformer(models_, config_, transformer_text_tokens, image_tokens);
-        QwenTransformer negative_transformer(models_, config_, negative_transformer_text_tokens, image_tokens);
+        QwenTransformer positive_transformer(models(), config_, transformer_text_tokens, image_tokens);
+        QwenTransformer negative_transformer(models(), config_, negative_transformer_text_tokens, image_tokens);
         transformer_ok = positive_transformer.prepare_text_to_image(text_embeds, cos, sin, mask, sigmas[0], control_context);
         if (!transformer_ok)
             fprintf(stderr, "pipeline positive transformer prefix prefill failed\n");
@@ -378,12 +470,19 @@ bool QwenImagePipeline::generate(const GenerateRequest& request, GenerateTimings
 
             for (int z = 0; z < steps; z++)
             {
-                if (models_.transformer_lora)
-                    models_.transformer_lora->set_step(z);
+                if (is_cancelled())
+                {
+                    log_message(LogLevel::Info, "t2i", "cancelled at step %d/%d img=%d/%d", z + 1, steps, b + 1, request.batch);
+                    transformer_ok = false;
+                    break;
+                }
+                const Clock::time_point step_begin = Clock::now();
+                if (models().transformer_lora)
+                    models().transformer_lora->set_step(z);
                 ncnn::Mat noise;
                 if (!positive_transformer.run(latents, sigmas[z], noise))
                 {
-                    fprintf(stderr, "pipeline transformer failed at step %d of image %d\n", z, b);
+                    log_message(LogLevel::Error, "t2i", "transformer failed at step %d of image %d", z, b);
                     transformer_ok = false;
                     break;
                 }
@@ -392,7 +491,7 @@ bool QwenImagePipeline::generate(const GenerateRequest& request, GenerateTimings
                     ncnn::Mat negative_noise;
                     if (!negative_transformer.run(latents, sigmas[z], negative_noise) || negative_noise.w != noise.w || negative_noise.h != noise.h)
                     {
-                        fprintf(stderr, "pipeline negative transformer failed at step %d of image %d\n", z, b);
+                        log_message(LogLevel::Error, "t2i", "negative transformer failed at step %d of image %d", z, b);
                         transformer_ok = false;
                         break;
                     }
@@ -412,14 +511,7 @@ bool QwenImagePipeline::generate(const GenerateRequest& request, GenerateTimings
                         write_f32(dump_prefix + ".noise.f32", noise);
                     }
                 }
-                if (request.batch > 1)
-                {
-                    fprintf(stderr, "step %d/%d of image %d/%d done\n", z + 1, steps, b + 1, request.batch);
-                }
-                else
-                {
-                    fprintf(stderr, "step %d/%d done\n", z + 1, steps);
-                }
+                log_message(LogLevel::Info, "t2i", "step %d/%d img=%d/%d ms=%.1f", z + 1, steps, b + 1, request.batch, ms_since(step_begin));
             }
             if (transformer_ok)
             {
@@ -430,14 +522,32 @@ bool QwenImagePipeline::generate(const GenerateRequest& request, GenerateTimings
         }
     }
     if (config_.keep_resident)
-        models_.clear_transformer_workspace();
+        models().clear_transformer_workspace();
     else
-        models_.unload_transformer();
+        models().unload_transformer();
     if (!transformer_ok)
         return false;
     if (timings) timings->transformer_ms = ms_since(transformer_begin);
+    log_message(
+        LogLevel::Info,
+        "t2i",
+        "size=%dx%d steps=%d batch=%d cfg=%.2f text_cache=%s transformer_ms=%.1f (%.1f ms/step)",
+        width,
+        height,
+        steps,
+        request.batch,
+        do_true_cfg ? request.guidance_scale : 1.0f,
+        text_cache_hit ? "hit" : "miss",
+        ms_since(transformer_begin),
+        steps > 0 && request.batch > 0 ? ms_since(transformer_begin) / (steps * request.batch) : 0.0);
 
-    if (!models_.load_vae_decoder(paths_, config_))
+    if (is_cancelled())
+    {
+        log_message(LogLevel::Info, "t2i", "cancelled before VAE decode");
+        return false;
+    }
+
+    if (!models().load_vae_decoder(paths_, config_))
     {
         fprintf(stderr, "pipeline VAE decoder graph load failed\n");
         return false;
@@ -445,7 +555,7 @@ bool QwenImagePipeline::generate(const GenerateRequest& request, GenerateTimings
     double vae_decoder_ms = 0.0;
     bool vae_ok = true;
     {
-        QwenVaeDecoder decoder(*models_.vae_decoder, config_);
+        QwenVaeDecoder decoder(*models().vae_decoder, config_);
         for (int b = 0; b < request.batch; b++)
         {
             ncnn::Mat image;
@@ -491,11 +601,13 @@ bool QwenImagePipeline::generate(const GenerateRequest& request, GenerateTimings
         }
     }
     if (!config_.keep_resident)
-        models_.unload_vae_decoder();
+        models().unload_vae_decoder();
     if (!vae_ok)
         return false;
     if (timings) timings->vae_decoder_ms = vae_decoder_ms;
-    if (timings) timings->total_ms = ms_since(text_begin);
+    const double total_ms = ms_since(text_begin);
+    if (timings) timings->total_ms = total_ms;
+    log_message(LogLevel::Info, "t2i", "done vae_dec_ms=%.1f total_ms=%.1f", vae_decoder_ms, total_ms);
     return true;
 }
 }

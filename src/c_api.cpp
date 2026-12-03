@@ -15,6 +15,7 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <string>
 #include <vector>
@@ -30,20 +31,27 @@ using namespace qwenimage;
 
 namespace {
 
-std::atomic<int> g_gpu_refcount{0};
+std::mutex g_gpu_mutex;
+int g_gpu_refcount = 0;
 
 void retain_gpu()
 {
+    std::lock_guard<std::mutex> lock(g_gpu_mutex);
 #if NCNN_VULKAN
-    if (g_gpu_refcount.fetch_add(1) == 0)
+    if (g_gpu_refcount == 0)
         ncnn::create_gpu_instance();
 #endif
+    g_gpu_refcount++;
 }
 
 void release_gpu()
 {
+    std::lock_guard<std::mutex> lock(g_gpu_mutex);
+    if (g_gpu_refcount <= 0)
+        return;
+    g_gpu_refcount--;
 #if NCNN_VULKAN
-    if (g_gpu_refcount.fetch_sub(1) == 1)
+    if (g_gpu_refcount == 0)
         ncnn::destroy_gpu_instance();
 #endif
 }
@@ -88,31 +96,95 @@ std::filesystem::path make_job_dir()
     static std::atomic<uint64_t> counter{0};
     const uint64_t id = counter.fetch_add(1);
     const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
-    auto dir = std::filesystem::temp_directory_path() / ("qi_capi_" + std::to_string(now) + "_" + std::to_string(id));
     std::error_code ec;
+    auto base = std::filesystem::temp_directory_path(ec);
+    if (ec || base.empty())
+        base = std::filesystem::current_path(ec);
+    auto dir = base / ("qi_capi_" + std::to_string(now) + "_" + std::to_string(id));
     std::filesystem::create_directories(dir, ec);
     return dir;
 }
 
-bool read_file_bytes(const std::string& path, std::vector<uint8_t>& out)
+void fnv1a_update(uint64_t& h, const void* data, size_t len)
 {
-    std::ifstream f(path, std::ios::binary | std::ios::ate);
-    if (!f)
-        return false;
-    const std::streamsize sz = f.tellg();
-    if (sz < 0)
-        return false;
-    f.seekg(0, std::ios::beg);
-    out.resize(static_cast<size_t>(sz));
-    return sz == 0 || static_cast<bool>(f.read(reinterpret_cast<char*>(out.data()), sz));
+    const uint8_t* p = static_cast<const uint8_t*>(data);
+    for (size_t i = 0; i < len; i++)
+    {
+        h ^= p[i];
+        h *= 1099511628211ULL;
+    }
+}
+
+void fnv1a_update_str(uint64_t& h, const std::string& s)
+{
+    const uint64_t len = static_cast<uint64_t>(s.size());
+    fnv1a_update(h, &len, sizeof(len));
+    if (!s.empty())
+        fnv1a_update(h, s.data(), s.size());
+}
+
+std::string build_edit_cache_key(
+    const qi_generate_request_t* req,
+    int condition_resolution,
+    bool do_true_cfg)
+{
+    uint64_t h = 14695981039346656037ULL;
+    fnv1a_update(h, &condition_resolution, sizeof(condition_resolution));
+    const uint8_t cfg_flag = do_true_cfg ? 1 : 0;
+    fnv1a_update(h, &cfg_flag, sizeof(cfg_flag));
+    fnv1a_update_str(h, req->prompt ? req->prompt : "");
+    if (do_true_cfg)
+        fnv1a_update_str(h, req->negative_prompt ? req->negative_prompt : "");
+
+    const int32_t file_count = (req->ref_images && req->ref_image_count > 0) ? req->ref_image_count : 0;
+    const char file_tag = 'F';
+    fnv1a_update(h, &file_tag, 1);
+    fnv1a_update(h, &file_count, sizeof(file_count));
+    for (int i = 0; i < file_count; i++)
+    {
+        if (!req->ref_images[i] || !*req->ref_images[i])
+            continue;
+        const std::string p(req->ref_images[i]);
+        fnv1a_update_str(h, p);
+        std::error_code ec;
+        const auto sz = std::filesystem::file_size(p, ec);
+        if (!ec)
+            fnv1a_update(h, &sz, sizeof(sz));
+        const auto mt = std::filesystem::last_write_time(p, ec);
+        if (!ec)
+        {
+            const auto cnt = mt.time_since_epoch().count();
+            fnv1a_update(h, &cnt, sizeof(cnt));
+        }
+    }
+    const int32_t buf_count = (req->ref_image_buffers && req->ref_image_buffer_count > 0) ? req->ref_image_buffer_count : 0;
+    const char buf_tag = 'B';
+    fnv1a_update(h, &buf_tag, 1);
+    fnv1a_update(h, &buf_count, sizeof(buf_count));
+    for (int i = 0; i < buf_count; i++)
+    {
+        const auto& bv = req->ref_image_buffers[i];
+        if (!bv.data || bv.size == 0)
+            continue;
+        const uint64_t sz = static_cast<uint64_t>(bv.size);
+        fnv1a_update(h, &sz, sizeof(sz));
+        fnv1a_update(h, bv.data, bv.size);
+    }
+
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(h));
+    return std::string(buf);
 }
 
 } // namespace
 
 struct qi_engine
 {
+    std::mutex mu;
+    std::atomic<bool> cancel_requested{false};
     std::string model_dir;
     RuntimeConfig config;
+    std::shared_ptr<QwenModelSet> shared_models = std::make_shared<QwenModelSet>();
     QwenImagePipeline t2i_pipeline;
     QwenImageEditPipeline edit_pipeline;
     bool edit_ready = false;
@@ -120,6 +192,11 @@ struct qi_engine
 };
 
 extern "C" {
+
+QI_API void qi_set_log_callback(qi_log_cb cb, void* user_data)
+{
+    qwenimage::set_log_sink(cb, user_data);
+}
 
 QI_API qi_engine_t* qi_engine_create(const qi_engine_config_t* cfg, char* err_buf, size_t err_buf_size)
 {
@@ -167,6 +244,9 @@ QI_API qi_engine_t* qi_engine_create(const qi_engine_config_t* cfg, char* err_bu
     }
     engine->config = rc;
 
+    engine->t2i_pipeline.set_shared_models(engine->shared_models);
+    engine->edit_pipeline.set_shared_models(engine->shared_models);
+
     std::string err;
     if (!engine->t2i_pipeline.load(engine->model_dir, engine->config, &err))
     {
@@ -184,6 +264,12 @@ QI_API void qi_engine_destroy(qi_engine_t* engine)
 {
     if (!engine)
         return;
+    {
+        std::lock_guard<std::mutex> lock(engine->mu);
+        engine->t2i_pipeline.clear_text_cache();
+        engine->edit_pipeline.clear_condition_cache();
+        engine->shared_models->unload_all();
+    }
     delete engine;
     release_gpu();
 }
@@ -192,15 +278,25 @@ QI_API void qi_engine_unload(qi_engine_t* engine)
 {
     if (!engine)
         return;
-    engine->t2i_pipeline.unload();
-    engine->edit_pipeline.unload();
+    std::lock_guard<std::mutex> lock(engine->mu);
+    engine->t2i_pipeline.clear_text_cache();
+    engine->edit_pipeline.clear_condition_cache();
+    engine->shared_models->unload_all();
 }
 
 QI_API int32_t qi_engine_is_loaded(qi_engine_t* engine)
 {
     if (!engine)
         return 0;
-    return (engine->t2i_pipeline.has_loaded_models() || engine->edit_pipeline.has_loaded_models()) ? 1 : 0;
+    std::lock_guard<std::mutex> lock(engine->mu);
+    return engine->shared_models->has_loaded_models() ? 1 : 0;
+}
+
+QI_API void qi_engine_cancel(qi_engine_t* engine)
+{
+    if (!engine)
+        return;
+    engine->cancel_requested.store(true, std::memory_order_release);
 }
 
 QI_API int32_t qi_engine_generate(
@@ -221,8 +317,15 @@ QI_API int32_t qi_engine_generate(
         return code;
     };
 
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+    try
+    {
+#endif
     if (!engine || !req || !req->prompt || !*req->prompt)
         return fail(-1, "invalid engine or empty prompt");
+
+    std::lock_guard<std::mutex> lock(engine->mu);
+    engine->cancel_requested.store(false, std::memory_order_release);
 
     const std::string ext = (req->output_format && *req->output_format)
         ? ((std::strcmp(req->output_format, "jpeg") == 0 || std::strcmp(req->output_format, "jpg") == 0) ? "jpg"
@@ -239,75 +342,122 @@ QI_API int32_t qi_engine_generate(
         if (seed == 0) seed = 42;
     }
 
+    if (req->width < 0 || req->height < 0)
+        return fail(-1, "width and height must be non-negative");
     const int width = req->width > 0 ? req->width : 1024;
     const int height = req->height > 0 ? req->height : 1024;
-    const int batch = req->batch > 0 ? req->batch : 1;
+    const int batch = req->batch > 0 ? std::min(req->batch, 64) : 1;
 
-    // Collect reference images (file paths + in-memory buffers; temp dir created ONLY if inline ref buffers exist)
-    std::vector<std::string> ref_paths;
+    bool has_refs = false;
     if (req->ref_images && req->ref_image_count > 0)
     {
         for (int i = 0; i < req->ref_image_count; i++)
         {
             if (req->ref_images[i] && *req->ref_images[i])
-                ref_paths.emplace_back(req->ref_images[i]);
+            {
+                has_refs = true;
+                break;
+            }
         }
     }
-    if (req->ref_image_buffers && req->ref_image_buffer_count > 0)
+    if (!has_refs && req->ref_image_buffers && req->ref_image_buffer_count > 0)
     {
         for (int i = 0; i < req->ref_image_buffer_count; i++)
         {
-            const auto& bv = req->ref_image_buffers[i];
-            if (!bv.data || bv.size == 0)
-                continue;
-            if (job_guard.dir.empty())
-                job_guard.dir = make_job_dir();
-            const std::string ref_ext = sniff_ext(bv.data, bv.size);
-            const std::string p = (job_guard.dir / ("ref_" + std::to_string(i) + "." + ref_ext)).string();
-            std::ofstream ofs(p, std::ios::binary);
-            if (!ofs || !ofs.write(reinterpret_cast<const char*>(bv.data), static_cast<std::streamsize>(bv.size)))
-                return fail(-2, "failed to write in-memory reference image");
-            ref_paths.push_back(p);
+            if (req->ref_image_buffers[i].data && req->ref_image_buffers[i].size > 0)
+            {
+                has_refs = true;
+                break;
+            }
         }
     }
 
     std::vector<std::vector<uint8_t>> encoded_images;
     encoded_images.reserve(static_cast<size_t>(batch));
 
-    const bool is_edit = !ref_paths.empty();
-    if (is_edit)
+    if (has_refs)
     {
         if (!engine->edit_ready)
             return fail(-3, "edit pipeline is not available for this model directory");
-        // Avoid holding duplicate transformers across T2I and Edit pipelines
-        if (engine->t2i_pipeline.has_loaded_models())
-            engine->t2i_pipeline.unload();
 
         EditRequest ereq;
         std::string prep_err;
         const bool has_neg = req->negative_prompt && *req->negative_prompt;
         const float guidance_scale = req->guidance_scale > 0.f ? req->guidance_scale : 1.f;
+        const bool do_true_cfg = guidance_scale > 1.f && has_neg;
+        const bool has_controlnet = req->control_image && *req->control_image;
         const int steps = req->steps > 0 ? req->steps : (is_turbo_model_dir(engine->model_dir) ? 8 : 40);
         // Compute condition resolution from output pixel area (sqrt(W*H)), capped at 1024 (1M px)
         // so wide/tall outputs like 1920x1080 never inflate reference images to 1920x1920 / 2560x1440.
         const int area_side = static_cast<int>(std::lround(std::sqrt(static_cast<double>(width) * static_cast<double>(height))));
         const int condition_resolution = std::min(1024, std::max(32, area_side));
-        if (!prepare_native_edit_request(
-                engine->model_dir,
-                ref_paths,
-                req->prompt,
-                has_neg ? req->negative_prompt : "",
-                guidance_scale > 1.f && has_neg,
-                condition_resolution,
-                width,
-                height,
-                steps,
-                static_cast<unsigned long long>(seed),
-                "",
-                ereq,
-                &prep_err))
+
+        const std::string cache_key = (engine->keep_resident && !has_controlnet)
+            ? build_edit_cache_key(req, condition_resolution, do_true_cfg)
+            : std::string();
+        const bool cache_hit = !cache_key.empty() && engine->edit_pipeline.has_cached_condition(cache_key);
+
+        if (cache_hit)
         {
-            return fail(-4, prep_err.empty() ? "failed to prepare edit request" : prep_err);
+            ereq.width = width;
+            ereq.height = height;
+            ereq.steps = steps;
+            ereq.seed = seed;
+            ereq.negative_prompt = has_neg ? req->negative_prompt : "";
+            ereq.has_negative_prompt = has_neg;
+            ereq.cache_key = cache_key;
+            ereq.use_cached_condition = true;
+        }
+        else
+        {
+            // Materialize reference images only on cache miss.
+            std::vector<std::string> ref_paths;
+            if (req->ref_images && req->ref_image_count > 0)
+            {
+                for (int i = 0; i < req->ref_image_count; i++)
+                {
+                    if (req->ref_images[i] && *req->ref_images[i])
+                        ref_paths.emplace_back(req->ref_images[i]);
+                }
+            }
+            if (req->ref_image_buffers && req->ref_image_buffer_count > 0)
+            {
+                for (int i = 0; i < req->ref_image_buffer_count; i++)
+                {
+                    const auto& bv = req->ref_image_buffers[i];
+                    if (!bv.data || bv.size == 0)
+                        continue;
+                    if (job_guard.dir.empty())
+                        job_guard.dir = make_job_dir();
+                    const std::string ref_ext = sniff_ext(bv.data, bv.size);
+                    const std::string p = (job_guard.dir / ("ref_" + std::to_string(i) + "." + ref_ext)).string();
+                    std::ofstream ofs(p, std::ios::binary);
+                    if (!ofs || !ofs.write(reinterpret_cast<const char*>(bv.data), static_cast<std::streamsize>(bv.size)))
+                        return fail(-2, "failed to write in-memory reference image");
+                    ref_paths.push_back(p);
+                }
+            }
+            const auto prep_begin = std::chrono::steady_clock::now();
+            if (!prepare_native_edit_request(
+                    engine->model_dir,
+                    ref_paths,
+                    req->prompt,
+                    has_neg ? req->negative_prompt : "",
+                    do_true_cfg,
+                    condition_resolution,
+                    width,
+                    height,
+                    steps,
+                    static_cast<unsigned long long>(seed),
+                    "",
+                    ereq,
+                    &prep_err))
+            {
+                return fail(-4, prep_err.empty() ? "failed to prepare edit request" : prep_err);
+            }
+            const double prep_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - prep_begin).count();
+            log_message(LogLevel::Info, "edit", "prepare_native_edit refs=%zu cond_res=%d ms=%.1f", ref_paths.size(), condition_resolution, prep_ms);
+            ereq.cache_key = cache_key;
         }
         ereq.output.clear();
         ereq.output_format = ext;
@@ -323,14 +473,20 @@ QI_API int32_t qi_engine_generate(
         if (req->control_image && *req->control_image)
         {
             ereq.control_image_path = req->control_image;
-            if (req->controlnet_path && *req->controlnet_path)
-                ereq.controlnet_path = req->controlnet_path;
+            ereq.controlnet_path = (req->controlnet_path && *req->controlnet_path)
+                ? req->controlnet_path
+                : make_model_paths(engine->model_dir).controlnet.param;
             ereq.control_scale = req->control_scale > 0.f ? req->control_scale : 1.f;
         }
 
+        ereq.cancel_flag = &engine->cancel_requested;
         EditTimings et;
         if (!engine->edit_pipeline.generate(ereq, &et))
+        {
+            if (engine->cancel_requested.load(std::memory_order_acquire))
+                return fail(-10, "cancelled");
             return fail(-5, "edit generation failed");
+        }
 
         out_result->timings.vision_ms = et.vision_ms;
         out_result->timings.text_encoder_ms = et.text_encoder_ms;
@@ -341,8 +497,8 @@ QI_API int32_t qi_engine_generate(
     }
     else
     {
-        if (engine->edit_pipeline.has_loaded_models())
-            engine->edit_pipeline.unload();
+        // Release edit prefix KV cache before T2I so VRAM stays free for text_encoder/transformer.
+        engine->edit_pipeline.clear_prefill_cache();
         GenerateRequest greq;
         greq.prompt = req->prompt;
         if (req->negative_prompt && *req->negative_prompt)
@@ -368,14 +524,20 @@ QI_API int32_t qi_engine_generate(
         if (req->control_image && *req->control_image)
         {
             greq.control_image_path = req->control_image;
-            if (req->controlnet_path && *req->controlnet_path)
-                greq.controlnet_path = req->controlnet_path;
+            greq.controlnet_path = (req->controlnet_path && *req->controlnet_path)
+                ? req->controlnet_path
+                : make_model_paths(engine->model_dir).controlnet.param;
             greq.control_scale = req->control_scale > 0.f ? req->control_scale : 1.f;
         }
 
+        greq.cancel_flag = &engine->cancel_requested;
         GenerateTimings gt;
         if (!engine->t2i_pipeline.generate(greq, &gt))
+        {
+            if (engine->cancel_requested.load(std::memory_order_acquire))
+                return fail(-10, "cancelled");
             return fail(-5, "text-to-image generation failed");
+        }
 
         out_result->timings.text_encoder_ms = gt.text_encoder_ms;
         out_result->timings.transformer_ms = gt.transformer_ms;
@@ -392,6 +554,13 @@ QI_API int32_t qi_engine_generate(
     for (int i = 0; i < count; i++)
     {
         const auto& bytes = encoded_images[static_cast<size_t>(i)];
+        if (bytes.empty())
+        {
+            out_result->images = items;
+            out_result->image_count = i;
+            qi_result_free(out_result);
+            return fail(-6, "encoded image buffer is empty");
+        }
         uint8_t* buf = static_cast<uint8_t*>(std::malloc(bytes.size()));
         if (!buf)
         {
@@ -412,6 +581,17 @@ QI_API int32_t qi_engine_generate(
     out_result->images = items;
     out_result->image_count = count;
     return 0;
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+    }
+    catch (const std::exception& e)
+    {
+        return fail(-99, std::string("unhandled C++ exception: ") + e.what());
+    }
+    catch (...)
+    {
+        return fail(-99, "unhandled unknown C++ exception");
+    }
+#endif
 }
 
 QI_API void qi_result_free(qi_generate_result_t* result)

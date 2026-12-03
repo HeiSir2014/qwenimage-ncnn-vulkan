@@ -66,7 +66,7 @@ static const char k_quant_gemm_q8_shader[] = R"glsl(
 #version 450
 
 layout(binding = 0) readonly buffer bottom_blob { sfp bottom_blob_data[]; };
-layout(binding = 1) writeonly buffer top_blob { sfp top_blob_data[]; };
+layout(binding = 1) buffer top_blob { sfp top_blob_data[]; };
 layout(binding = 2) readonly buffer qdata_blob { uint qdata_data[]; };
 layout(binding = 3) readonly buffer scales_blob { uint scales_data[]; };
 
@@ -190,7 +190,7 @@ static const char k_quant_gemm_q4_1_shader[] = R"glsl(
 #version 450
 
 layout(binding = 0) readonly buffer bottom_blob { sfp bottom_blob_data[]; };
-layout(binding = 1) writeonly buffer top_blob { sfp top_blob_data[]; };
+layout(binding = 1) buffer top_blob { sfp top_blob_data[]; };
 layout(binding = 2) readonly buffer qdata_blob { uint qdata_data[]; };
 layout(binding = 3) readonly buffer scales_blob { uint scales_data[]; };
 
@@ -320,7 +320,7 @@ static const char k_quant_gemm_q8_coopmat_shader[] = R"glsl(
 #extension GL_KHR_cooperative_matrix : require
 
 layout(binding = 0) readonly buffer bottom_blob { sfp bottom_blob_data[]; };
-layout(binding = 1) writeonly buffer top_blob { sfp top_blob_data[]; };
+layout(binding = 1) buffer top_blob { sfp top_blob_data[]; };
 layout(binding = 2) readonly buffer qdata_blob { uint qdata_data[]; };
 layout(binding = 3) readonly buffer scales_blob { uint scales_data[]; };
 
@@ -368,7 +368,7 @@ void main()
             const int row = idx >> 5;
             const int col = idx & 31;
             const int gm = block_m + row;
-            A_tile[row * 40 + col] = (gm < p.M) ? float16_t(float(buffer_ld1(bottom_blob_data, gm * p.K + k_base + col))) : float16_t(0.0);
+            A_tile[row * 40 + col] = (gm < p.M) ? float16_t(clamp(float(buffer_ld1(bottom_blob_data, gm * p.K + k_base + col)), -65504.0, 65504.0)) : float16_t(0.0);
         }
 
         for (int i = 0; i < 8; i++)
@@ -382,12 +382,12 @@ void main()
             {
                 const int s_idx = gn * p.groups_per_row + g;
                 const vec2 sp = unpackHalf2x16(scales_data[s_idx >> 1]);
-                const float16_t sc = float16_t(((s_idx & 1) == 0) ? sp.x : sp.y);
+                const float sc = ((s_idx & 1) == 0) ? sp.x : sp.y;
                 const int packed = int(qdata_data[gn * k_u32_stride + (g << 3) + ucol]);
-                B_tile[c0 + 0] = float16_t(bitfieldExtract(packed, 0, 8)) * sc;
-                B_tile[c0 + 1] = float16_t(bitfieldExtract(packed, 8, 8)) * sc;
-                B_tile[c0 + 2] = float16_t(bitfieldExtract(packed, 16, 8)) * sc;
-                B_tile[c0 + 3] = float16_t(bitfieldExtract(packed, 24, 8)) * sc;
+                B_tile[c0 + 0] = float16_t(float(bitfieldExtract(packed, 0, 8)) * sc);
+                B_tile[c0 + 1] = float16_t(float(bitfieldExtract(packed, 8, 8)) * sc);
+                B_tile[c0 + 2] = float16_t(float(bitfieldExtract(packed, 16, 8)) * sc);
+                B_tile[c0 + 3] = float16_t(float(bitfieldExtract(packed, 24, 8)) * sc);
             }
             else
             {
@@ -436,14 +436,14 @@ void main()
 
     #define STORE_TILE(ACC, MOFF, NOFF) \
         coopMatStore(ACC, C_scratch, sg_base, 16, gl_CooperativeMatrixLayoutRowMajor); \
-        subgroupMemoryBarrierShared(); \
+        controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease); \
         for (int e = 0; e < 8; e++) { \
             const int li = lane + e * 32; \
             const int gm = base_m + (MOFF) + (li >> 4); \
             const int gn = base_n + (NOFF) + (li & 15); \
             if (gm < p.M && gn < p.N) buffer_st1(top_blob_data, gm * p.N + gn, C_scratch[sg_base + li]); \
         } \
-        subgroupMemoryBarrierShared();
+        controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
 
     STORE_TILE(acc00, 0,  0)
     STORE_TILE(acc01, 0,  16)
@@ -468,7 +468,7 @@ static const char k_quant_gemm_q4_1_coopmat_shader[] = R"glsl(
 #extension GL_KHR_cooperative_matrix : require
 
 layout(binding = 0) readonly buffer bottom_blob { sfp bottom_blob_data[]; };
-layout(binding = 1) writeonly buffer top_blob { sfp top_blob_data[]; };
+layout(binding = 1) buffer top_blob { sfp top_blob_data[]; };
 layout(binding = 2) readonly buffer qdata_blob { uint qdata_data[]; };
 layout(binding = 3) readonly buffer scales_blob { uint scales_data[]; };
 
@@ -516,7 +516,7 @@ void main()
             const int row = idx >> 5;
             const int col = idx & 31;
             const int gm = block_m + row;
-            A_tile[row * 40 + col] = (gm < p.M) ? float16_t(float(buffer_ld1(bottom_blob_data, gm * p.K + k_base + col))) : float16_t(0.0);
+            A_tile[row * 40 + col] = (gm < p.M) ? float16_t(clamp(float(buffer_ld1(bottom_blob_data, gm * p.K + k_base + col)), -65504.0, 65504.0)) : float16_t(0.0);
         }
 
         for (int i = 0; i < 4; i++)
@@ -529,17 +529,17 @@ void main()
             if (gn < p.N)
             {
                 const vec2 sm = unpackHalf2x16(scales_data[gn * p.groups_per_row + g]);
-                const float16_t sc = float16_t(sm.x);
-                const float16_t mn = float16_t(sm.y);
+                const float sc = sm.x;
+                const float mn = sm.y;
                 const uint packed = qdata_data[gn * k_u32_stride + (g << 2) + ucol];
-                B_tile[c0 + 0] = fma(float16_t((packed >> 0)  & 0xFu), sc, mn);
-                B_tile[c0 + 1] = fma(float16_t((packed >> 4)  & 0xFu), sc, mn);
-                B_tile[c0 + 2] = fma(float16_t((packed >> 8)  & 0xFu), sc, mn);
-                B_tile[c0 + 3] = fma(float16_t((packed >> 12) & 0xFu), sc, mn);
-                B_tile[c0 + 4] = fma(float16_t((packed >> 16) & 0xFu), sc, mn);
-                B_tile[c0 + 5] = fma(float16_t((packed >> 20) & 0xFu), sc, mn);
-                B_tile[c0 + 6] = fma(float16_t((packed >> 24) & 0xFu), sc, mn);
-                B_tile[c0 + 7] = fma(float16_t((packed >> 28) & 0xFu), sc, mn);
+                B_tile[c0 + 0] = float16_t(fma(float((packed >> 0)  & 0xFu), sc, mn));
+                B_tile[c0 + 1] = float16_t(fma(float((packed >> 4)  & 0xFu), sc, mn));
+                B_tile[c0 + 2] = float16_t(fma(float((packed >> 8)  & 0xFu), sc, mn));
+                B_tile[c0 + 3] = float16_t(fma(float((packed >> 12) & 0xFu), sc, mn));
+                B_tile[c0 + 4] = float16_t(fma(float((packed >> 16) & 0xFu), sc, mn));
+                B_tile[c0 + 5] = float16_t(fma(float((packed >> 20) & 0xFu), sc, mn));
+                B_tile[c0 + 6] = float16_t(fma(float((packed >> 24) & 0xFu), sc, mn));
+                B_tile[c0 + 7] = float16_t(fma(float((packed >> 28) & 0xFu), sc, mn));
             }
             else
             {
@@ -586,14 +586,14 @@ void main()
 
     #define STORE_TILE(ACC, MOFF, NOFF) \
         coopMatStore(ACC, C_scratch, sg_base, 16, gl_CooperativeMatrixLayoutRowMajor); \
-        subgroupMemoryBarrierShared(); \
+        controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease); \
         for (int e = 0; e < 8; e++) { \
             const int li = lane + e * 32; \
             const int gm = base_m + (MOFF) + (li >> 4); \
             const int gn = base_n + (NOFF) + (li & 15); \
             if (gm < p.M && gn < p.N) buffer_st1(top_blob_data, gm * p.N + gn, C_scratch[sg_base + li]); \
         } \
-        subgroupMemoryBarrierShared();
+        controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
 
     STORE_TILE(acc00, 0,  0)
     STORE_TILE(acc01, 0,  16)
@@ -618,7 +618,7 @@ static const char k_quant_gemm_q2_1_coopmat_shader[] = R"glsl(
 #extension GL_KHR_cooperative_matrix : require
 
 layout(binding = 0) readonly buffer bottom_blob { sfp bottom_blob_data[]; };
-layout(binding = 1) writeonly buffer top_blob { sfp top_blob_data[]; };
+layout(binding = 1) buffer top_blob { sfp top_blob_data[]; };
 layout(binding = 2) readonly buffer qdata_blob { uint qdata_data[]; };
 layout(binding = 3) readonly buffer scales_blob { uint scales_data[]; };
 
@@ -662,7 +662,7 @@ void main()
             const int row = idx >> 5;
             const int col = idx & 31;
             const int gm = block_m + row;
-            A_tile[idx] = (gm < p.M) ? float16_t(float(buffer_ld1(bottom_blob_data, gm * p.K + k_base + col))) : float16_t(0.0);
+            A_tile[idx] = (gm < p.M) ? float16_t(clamp(float(buffer_ld1(bottom_blob_data, gm * p.K + k_base + col)), -65504.0, 65504.0)) : float16_t(0.0);
         }
 
         // Exactly 1 uint32 (= 16 x 2-bit weights) per thread across 128 threads -> covers 64 x 32!
@@ -716,37 +716,37 @@ void main()
     const int base_n = block_n + sg_n * 32;
 
     coopMatStore(acc00, C_scratch, sg_base, 16, gl_CooperativeMatrixLayoutRowMajor);
-    subgroupMemoryBarrierShared();
+    controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
     for (int e = 0; e < 8; e++) {
         const int li = lane + e * 32;
         const int gm = base_m + (li >> 4);
         const int gn = base_n + (li & 15);
         if (gm < p.M && gn < p.N) buffer_st1(top_blob_data, gm * p.N + gn, C_scratch[sg_base + li]);
     }
-    subgroupMemoryBarrierShared();
+    controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
 
     coopMatStore(acc01, C_scratch, sg_base, 16, gl_CooperativeMatrixLayoutRowMajor);
-    subgroupMemoryBarrierShared();
+    controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
     for (int e = 0; e < 8; e++) {
         const int li = lane + e * 32;
         const int gm = base_m + (li >> 4);
         const int gn = base_n + 16 + (li & 15);
         if (gm < p.M && gn < p.N) buffer_st1(top_blob_data, gm * p.N + gn, C_scratch[sg_base + li]);
     }
-    subgroupMemoryBarrierShared();
+    controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
 
     coopMatStore(acc10, C_scratch, sg_base, 16, gl_CooperativeMatrixLayoutRowMajor);
-    subgroupMemoryBarrierShared();
+    controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
     for (int e = 0; e < 8; e++) {
         const int li = lane + e * 32;
         const int gm = base_m + 16 + (li >> 4);
         const int gn = base_n + (li & 15);
         if (gm < p.M && gn < p.N) buffer_st1(top_blob_data, gm * p.N + gn, C_scratch[sg_base + li]);
     }
-    subgroupMemoryBarrierShared();
+    controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
 
     coopMatStore(acc11, C_scratch, sg_base, 16, gl_CooperativeMatrixLayoutRowMajor);
-    subgroupMemoryBarrierShared();
+    controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
     for (int e = 0; e < 8; e++) {
         const int li = lane + e * 32;
         const int gm = base_m + 16 + (li >> 4);
@@ -761,7 +761,7 @@ static const char k_quant_gemm_q2_1_shader[] = R"glsl(
 #version 450
 
 layout(binding = 0) readonly buffer bottom_blob { sfp bottom_blob_data[]; };
-layout(binding = 1) writeonly buffer top_blob { sfp top_blob_data[]; };
+layout(binding = 1) buffer top_blob { sfp top_blob_data[]; };
 layout(binding = 2) readonly buffer qdata_blob { uint qdata_data[]; };
 layout(binding = 3) readonly buffer scales_blob { uint scales_data[]; };
 
@@ -1061,9 +1061,17 @@ int QuantGemm::create_pipeline(const ncnn::Option& opt)
     if (!opt.use_vulkan_compute)
         return 0;
 
+    delete pipeline_;
+    pipeline_ = nullptr;
+
+    // 64x128x32 coopmat tile uses (64*40 + 128*40)*2 + 1024*4 = 19,456 bytes shared memory
+    constexpr uint32_t kRequiredCoopMatSmem = 19456;
     use_coopmat_ = opt.use_cooperative_matrix
                    && vkdev->info.support_VK_KHR_cooperative_matrix()
                    && vkdev->info.support_cooperative_matrix()
+                   && vkdev->info.support_cooperative_matrix_16_16_16()
+                   && vkdev->info.support_fp16_arithmetic()
+                   && vkdev->info.max_shared_memory_size() >= kRequiredCoopMatSmem
                    && vkdev->info.subgroup_size() == 32;
 
     auto pick_shader = [&](bool coop) -> const char* {
@@ -1074,37 +1082,40 @@ int QuantGemm::create_pipeline(const ncnn::Option& opt)
         return coop ? k_quant_gemm_q2_1_coopmat_shader : k_quant_gemm_q2_1_shader;
     };
 
-    const char* shader_src = pick_shader(use_coopmat_);
-    std::vector<uint32_t> spirv;
-    int compile_ret = ncnn::compile_spirv_module(shader_src, opt, spirv);
-    if (compile_ret != 0 && use_coopmat_)
+    auto try_build = [&](bool coop) -> int {
+        const char* shader_src = pick_shader(coop);
+        std::vector<uint32_t> spirv;
+        int ret = ncnn::compile_spirv_module(shader_src, opt, spirv);
+        if (ret != 0)
+            return ret;
+        ncnn::Pipeline* pipe = new ncnn::Pipeline(vkdev);
+        if (coop)
+            pipe->set_local_size_xyz(128, 1, 1);
+        else
+            pipe->set_local_size_xyz(16, 16, 1);
+        ret = pipe->create(
+            spirv.data(), spirv.size() * sizeof(uint32_t),
+            std::vector<ncnn::vk_specialization_type>());
+        if (ret != 0)
+        {
+            delete pipe;
+            return ret;
+        }
+        pipeline_ = pipe;
+        return 0;
+    };
+
+    int ret = try_build(use_coopmat_);
+    if (ret != 0 && use_coopmat_)
     {
-        fprintf(stderr, "QuantGemm coopmat SPIR-V compile failed (ret=%d), falling back to SIMT\n", compile_ret);
+        fprintf(stderr, "QuantGemm coopmat pipeline failed (ret=%d), falling back to SIMT\n", ret);
         use_coopmat_ = false;
-        shader_src = pick_shader(false);
-        spirv.clear();
-        compile_ret = ncnn::compile_spirv_module(shader_src, opt, spirv);
+        ret = try_build(false);
     }
-    if (compile_ret != 0)
+    if (ret != 0)
     {
-        fprintf(stderr, "QuantGemm failed to compile SPIR-V shader (qtype=%d, ret=%d)\n", qtype_, compile_ret);
-        return compile_ret;
-    }
-
-    pipeline_ = new ncnn::Pipeline(vkdev);
-    if (use_coopmat_)
-        pipeline_->set_local_size_xyz(128, 1, 1);
-    else
-        pipeline_->set_local_size_xyz(16, 16, 1);
-
-    const int pipeline_ret = pipeline_->create(
-        spirv.data(), spirv.size() * sizeof(uint32_t),
-        std::vector<ncnn::vk_specialization_type>());
-    if (pipeline_ret != 0)
-    {
-        delete pipeline_;
-        pipeline_ = nullptr;
-        return pipeline_ret;
+        fprintf(stderr, "QuantGemm failed to build Vulkan pipeline (qtype=%d, ret=%d)\n", qtype_, ret);
+        return ret;
     }
     return 0;
 }
@@ -1130,6 +1141,12 @@ int QuantGemm::upload_model(ncnn::VkTransfer& cmd, const ncnn::Option& opt)
 
     cmd.record_upload(qdata_, qdata_vk_, raw_opt);
     cmd.record_upload(scales_, scales_vk_, raw_opt);
+    if (qdata_vk_.empty() || scales_vk_.empty())
+    {
+        qdata_vk_.release();
+        scales_vk_.release();
+        return -100;
+    }
     if (opt.lightmode)
     {
         qdata_.release();
@@ -1140,7 +1157,7 @@ int QuantGemm::upload_model(ncnn::VkTransfer& cmd, const ncnn::Option& opt)
 
 int QuantGemm::forward(const ncnn::VkMat& bottom_blob, ncnn::VkMat& top_blob, ncnn::VkCompute& cmd, const ncnn::Option& opt) const
 {
-    if (bottom_blob.dims != 2 || bottom_blob.w != K_ || bottom_blob.elempack != 1)
+    if (!pipeline_ || bottom_blob.empty() || bottom_blob.dims != 2 || bottom_blob.w != K_ || bottom_blob.h <= 0 || bottom_blob.elempack != 1)
         return -1;
 
     const int M = bottom_blob.h;

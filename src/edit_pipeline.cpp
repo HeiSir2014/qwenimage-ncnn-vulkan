@@ -136,7 +136,9 @@ bool make_multimodal_feature_rows(const VisionFeatures& vision, const ncnn::Mat&
 
 bool QwenImageEditPipeline::load(const std::string& model_dir, RuntimeConfig config, std::string* error)
 {
-    models_.unload_all();
+    if (models_ptr_.use_count() == 1)
+        models().unload_all();
+    clear_condition_cache();
     loaded_ = false;
     model_dir_ = model_dir;
     turbo_ = is_turbo_model_dir(model_dir);
@@ -163,8 +165,8 @@ bool QwenImageEditPipeline::generate(const EditRequest& request, EditTimings* ti
     }
 
     if (!config_.keep_resident)
-        models_.unload_all();
-    if (!models_.has_loaded_models())
+        models().unload_all();
+    if (!models().has_loaded_models())
     {
         if (!initialize_memory_budget(config_))
             return false;
@@ -187,6 +189,60 @@ bool QwenImageEditPipeline::generate(const EditRequest& request, EditTimings* ti
     const bool native_inputs = request.native_inputs;
     const bool has_negative_prompt = request.has_negative_prompt || !request.negative_prompt.empty();
     const bool do_true_cfg = request.guidance_scale > 1.f && has_negative_prompt;
+
+    const Clock::time_point pipeline_begin = Clock::now();
+    const auto is_cancelled = [&]() -> bool {
+        return request.cancel_flag && request.cancel_flag->load(std::memory_order_acquire);
+    };
+    if (is_cancelled())
+    {
+        log_message(LogLevel::Info, "edit", "cancelled before conditioning");
+        return false;
+    }
+    int prefix_tokens = 0;
+    int negative_prefix_tokens = 0;
+    int text_tokens = 0;
+    int negative_text_tokens = 0;
+    ncnn::Mat text;
+    std::vector<unsigned char> text_slots;
+    ncnn::Mat negative_text;
+    std::vector<unsigned char> negative_text_slots;
+    ncnn::Mat condition_latents;
+    std::vector<TransformerImageShape> image_shapes;
+    ncnn::Mat control_context;
+
+    auto cached_cond_it = (config_.keep_resident && request.use_cached_condition
+                           && !request.cache_key.empty() && request.controlnet_path.empty())
+        ? condition_cache_.find(request.cache_key)
+        : condition_cache_.end();
+    const bool condition_cache_hit = cached_cond_it != condition_cache_.end();
+
+    if (condition_cache_hit)
+    {
+        const CachedEditCondition& cached = cached_cond_it->second;
+        prefix_tokens = cached.prefix_tokens;
+        negative_prefix_tokens = cached.negative_prefix_tokens;
+        text_tokens = cached.text_tokens;
+        negative_text_tokens = cached.negative_text_tokens;
+        text = cached.text;
+        text_slots = cached.text_slots;
+        negative_text = cached.negative_text;
+        negative_text_slots = cached.negative_text_slots;
+        condition_latents = cached.condition_latents;
+        image_shapes = cached.image_shapes;
+        if (timings)
+        {
+            timings->vision_ms = 0.0;
+            timings->text_encoder_ms = 0.0;
+            timings->vae_encoder_ms = 0.0;
+        }
+        uint64_t transformer_weights = 0;
+        if (!get_transformer_weight_size(paths_, transformer_weights, request.controlnet_path, request.lora_path)
+            || !configure_auto_low_vram(config_, request.width, request.height, prefix_tokens, negative_prefix_tokens, transformer_weights, request.controlnet_path.empty()))
+            return false;
+    }
+    else
+    {
     if (do_true_cfg && !native_inputs)
     {
         fprintf(stderr, "negative prompt requires native image input preparation\n");
@@ -307,11 +363,11 @@ bool QwenImageEditPipeline::generate(const EditRequest& request, EditTimings* ti
     if (condition_token_count > (uint64_t)INT_MAX - std::max(full_tokens, negative_full_tokens))
         return false;
     const int condition_tokens = (int)condition_token_count;
-    int prefix_tokens = condition_tokens;
+    prefix_tokens = condition_tokens;
     for (int i = request.drop_system_tokens; i < full_tokens; i++)
         if (full_image_mask[i] == 0.f)
             prefix_tokens++;
-    int negative_prefix_tokens = 0;
+    negative_prefix_tokens = 0;
     if (do_true_cfg)
     {
         negative_prefix_tokens = condition_tokens;
@@ -323,7 +379,7 @@ bool QwenImageEditPipeline::generate(const EditRequest& request, EditTimings* ti
     if (!get_transformer_weight_size(paths_, transformer_weights, request.controlnet_path, request.lora_path) || !configure_auto_low_vram(config_, request.width, request.height, prefix_tokens, negative_prefix_tokens, transformer_weights, request.controlnet_path.empty()))
         return false;
 
-    if (!models_.load_vision_encoder(paths_, config_))
+    if (!models().load_vision_encoder(paths_, config_))
     {
         fprintf(stderr, "edit vision encoder graph load failed\n");
         return false;
@@ -332,11 +388,11 @@ bool QwenImageEditPipeline::generate(const EditRequest& request, EditTimings* ti
     const Clock::time_point vision_begin = Clock::now();
     bool vision_ok = false;
     {
-        QwenVisionEncoder vision(*models_.vision_encoder, config_);
+        QwenVisionEncoder vision(*models().vision_encoder, config_);
         vision_ok = vision.encode(patch, position, vision_cos, vision_sin, request.vision_patch_tokens, vision_features);
     }
     if (!config_.keep_resident)
-        models_.unload_vision_encoder();
+        models().unload_vision_encoder();
     if (!vision_ok)
     {
         fprintf(stderr, "edit vision encoder failed\n");
@@ -357,7 +413,15 @@ bool QwenImageEditPipeline::generate(const EditRequest& request, EditTimings* ti
         && !make_multimodal_feature_rows(vision_features, negative_image_mask, negative_full_tokens, negative_image_embeds, negative_deepstack, negative_full_slots))
         return false;
 
-    if (!models_.load_text_encoder(paths_, config_, true))
+    // Release any previous edit prefix KV cache before loading the 5GB text encoder
+    // so 16GB cards never hold text_encoder + transformer + old KV cache simultaneously.
+    clear_prefill_cache();
+    // On <=12GB cards (<14 GiB budget), also release resident transformer before loading
+    // edit text_encoder into VRAM so multimodal encoding runs at full GDDR6 speed (~3s vs ~78s).
+    // >=16GB cards (e.g. RTX 4070 Ti SUPER) keep transformer resident without reloading.
+    if (config_.gpu_memory_budget < (14ULL * 1024 * 1024 * 1024))
+        models().unload_transformer();
+    if (!models().load_text_encoder(paths_, config_, true))
     {
         fprintf(stderr, "edit text encoder graph load failed\n");
         return false;
@@ -367,14 +431,15 @@ bool QwenImageEditPipeline::generate(const EditRequest& request, EditTimings* ti
     const Clock::time_point text_begin = Clock::now();
     bool text_ok = false;
     {
-        QwenTextEncoder text_encoder(models_, config_);
+        QwenTextEncoder text_encoder(models(), config_);
         text_ok = text_encoder.encode_edit(ids, text_cos, text_sin, text_attention, image_embeds, full_image_mask, deepstack, full_text);
         if (text_ok && do_true_cfg)
             text_ok = text_encoder.encode_edit(negative_ids, negative_text_cos, negative_text_sin, negative_text_attention, negative_image_embeds, negative_image_mask, negative_deepstack, negative_full_text);
     }
-    // On 16GB cards, keep text_encoder unloaded during 1024x1024 edit so the 2GB KV cache stays in GPU VRAM
+    // On 16GB cards, keep text_encoder unloaded during edit transformer so the KV cache stays in GPU VRAM.
+    // Repeated edit requests with the same refs+prompt hit condition_cache_ and skip text_encoder completely.
     if (!config_.keep_resident || config_.gpu_memory_budget < (18ULL * 1024 * 1024 * 1024))
-        models_.unload_text_encoder();
+        models().unload_text_encoder();
     if (!text_ok)
     {
         fprintf(stderr, "edit text encoder failed\n");
@@ -383,18 +448,15 @@ bool QwenImageEditPipeline::generate(const EditRequest& request, EditTimings* ti
     if (timings) timings->text_encoder_ms = elapsed_ms(text_begin);
 
     const int drop = request.drop_system_tokens;
-    const int text_tokens = full_tokens - drop;
-    ncnn::Mat text;
+    text_tokens = full_tokens - drop;
     if (!drop_rows(full_text, drop, text))
         return false;
-    std::vector<unsigned char> text_slots(text_tokens);
+    text_slots.resize(text_tokens);
     for (int i = 0; i < text_tokens; i++)
         text_slots[i] = full_slots[drop + i];
 
-    const int negative_text_tokens = do_true_cfg
+    negative_text_tokens = do_true_cfg
         ? negative_full_tokens - drop : text_tokens;
-    ncnn::Mat negative_text;
-    std::vector<unsigned char> negative_text_slots;
     if (do_true_cfg)
     {
         if (!drop_rows(negative_full_text, drop, negative_text))
@@ -404,24 +466,23 @@ bool QwenImageEditPipeline::generate(const EditRequest& request, EditTimings* ti
             negative_text_slots[i] = negative_full_slots[drop + i];
     }
 
-    if (!models_.load_vae_encoder(paths_, config_))
+    if (!models().load_vae_encoder(paths_, config_))
     {
         fprintf(stderr, "edit VAE encoder graph load failed\n");
         return false;
     }
-    ncnn::Mat condition_latents(kLatent, condition_tokens);
+    condition_latents.create(kLatent, condition_tokens);
     if (condition_latents.empty())
     {
-        models_.unload_vae_encoder();
+        if (!config_.keep_resident)
+            models().unload_vae_encoder();
         return false;
     }
     int condition_offset = 0;
-    std::vector<TransformerImageShape> image_shapes;
     const Clock::time_point vae_encode_begin = Clock::now();
     bool vae_encode_ok = true;
-    ncnn::Mat control_context;
     {
-        QwenVaeEncoder encoder(*models_.vae_encoder, config_);
+        QwenVaeEncoder encoder(*models().vae_encoder, config_);
         for (size_t i = 0; i < rgba_images.size(); i++)
         {
             ncnn::Mat image_latents;
@@ -445,14 +506,12 @@ bool QwenImageEditPipeline::generate(const EditRequest& request, EditTimings* ti
         if (vae_encode_ok && !request.controlnet_path.empty())
             vae_encode_ok = encode_control_context(encoder, request.control_image_path, request.width, request.height, control_context);
     }
-    models_.unload_vae_encoder();
+    if (!config_.keep_resident)
+        models().unload_vae_encoder();
     if (!vae_encode_ok)
         return false;
     if (timings) timings->vae_encoder_ms = elapsed_ms(vae_encode_begin);
 
-    const int target_h = request.height / 16;
-    const int target_w = request.width / 16;
-    const int target_tokens = (int)target_token_count;
     int expected_image_slots = 0;
     for (const TransformerImageShape& shape : image_shapes)
         expected_image_slots += shape.height * shape.width / 4;
@@ -460,27 +519,74 @@ bool QwenImageEditPipeline::generate(const EditRequest& request, EditTimings* ti
         != expected_image_slots)
         return false;
 
-    image_shapes.push_back({target_h, target_w});
-    if (!models_.load_transformer(paths_, config_, request.lora_path, request.lora_scale, request.controlnet_path, request.control_scale))
+    if (config_.keep_resident && !request.cache_key.empty() && request.controlnet_path.empty())
     {
-        fprintf(stderr, "edit transformer graph load failed\n");
+        constexpr size_t kMaxEditConditionCache = 8;
+        auto existing_pos = std::find(condition_cache_order_.begin(), condition_cache_order_.end(), request.cache_key);
+        if (existing_pos != condition_cache_order_.end())
+            condition_cache_order_.erase(existing_pos);
+        while (condition_cache_.size() >= kMaxEditConditionCache && !condition_cache_order_.empty())
+        {
+            condition_cache_.erase(condition_cache_order_.front());
+            condition_cache_order_.pop_front();
+        }
+        CachedEditCondition entry;
+        entry.prefix_tokens = prefix_tokens;
+        entry.negative_prefix_tokens = negative_prefix_tokens;
+        entry.text_tokens = text_tokens;
+        entry.negative_text_tokens = negative_text_tokens;
+        entry.text = text;
+        entry.text_slots = text_slots;
+        entry.negative_text = negative_text;
+        entry.negative_text_slots = negative_text_slots;
+        entry.condition_latents = condition_latents;
+        entry.image_shapes = image_shapes;
+        condition_cache_[request.cache_key] = std::move(entry);
+        condition_cache_order_.push_back(request.cache_key);
+    }
+    }
+
+    const int target_h = request.height / 16;
+    const int target_w = request.width / 16;
+    const int target_tokens = (int)target_token_count;
+
+    image_shapes.push_back({target_h, target_w});
+
+    // Build prefill compatibility prefix before loading transformer so incompatible
+    // cached KV pools (up to 3.5 GiB) are freed before any transformer reload.
+    const std::string prefill_base_key = (config_.keep_resident && !request.cache_key.empty() && request.controlnet_path.empty())
+        ? (request.cache_key + "|" + std::to_string(request.width) + "x" + std::to_string(request.height)
+           + "|" + request.lora_path + "|" + std::to_string(request.lora_scale)
+           + "|" + (do_true_cfg ? "1" : "0")
+           + "|" + (config_.use_weights_in_host_memory ? "1" : "0")
+           + "|" + (config_.use_kvcache_in_host_memory ? "1" : "0"))
+        : std::string();
+    if (cached_prefill_ && (prefill_base_key.empty() || cached_prefill_->key.compare(0, prefill_base_key.size(), prefill_base_key) != 0))
+    {
+        clear_prefill_cache();
+    }
+
+    if (!models().load_transformer(paths_, config_, request.lora_path, request.lora_scale, request.controlnet_path, request.control_scale))
+    {
+        clear_prefill_cache();
+        log_message(LogLevel::Error, "edit", "transformer graph load failed");
         return false;
     }
     std::vector<float> sigmas;
-    if (models_.transformer_lora && models_.transformer_lora->has_pdd_output())
+    if (models().transformer_lora && models().transformer_lora->has_pdd_output())
     {
-        if (steps != models_.transformer_lora->required_steps())
+        if (steps != models().transformer_lora->required_steps())
         {
-            fprintf(stderr, "PDD LoRA requires exactly %d steps\n", models_.transformer_lora->required_steps());
+            fprintf(stderr, "PDD LoRA requires exactly %d steps\n", models().transformer_lora->required_steps());
             if (config_.keep_resident)
-        models_.clear_transformer_workspace();
-    else
-        models_.unload_transformer();
+                models().clear_transformer_workspace();
+            else
+                models().unload_transformer();
             return false;
         }
         sigmas.resize(steps + 1);
         for (int i = 0; i <= steps; i++)
-            sigmas[i] = models_.transformer_lora->sigma(i);
+            sigmas[i] = models().transformer_lora->sigma(i);
     }
     else if (turbo_)
         sigmas = QwenScheduler::make_turbo_sigmas();
@@ -489,18 +595,48 @@ bool QwenImageEditPipeline::generate(const EditRequest& request, EditTimings* ti
     std::vector<ncnn::Mat> batch_latents(request.batch);
     const Clock::time_point transformer_begin = Clock::now();
     bool transformer_ok = true;
+    double prefill_ms = 0.0;
+    double denoise_ms = 0.0;
+    bool prefill_cache_hit = false;
+
+    const std::string prefill_key = !prefill_base_key.empty()
+        ? (prefill_base_key + "|" + std::to_string(sigmas[0]))
+        : std::string();
+
     {
-        QwenTransformer positive_transformer(models_, config_, text_tokens, target_tokens);
-        QwenTransformer negative_transformer(models_, config_, negative_text_tokens, target_tokens);
-        transformer_ok = positive_transformer.prepare_edit(condition_latents, text, text_slots, image_shapes, sigmas[0], control_context);
-        if (!transformer_ok)
-            fprintf(stderr, "edit positive transformer prefix prefill failed\n");
-        if (transformer_ok && do_true_cfg)
+        std::unique_ptr<QwenTransformer> local_pos;
+        std::unique_ptr<QwenTransformer> local_neg;
+        QwenTransformer* pos_tr = nullptr;
+        QwenTransformer* neg_tr = nullptr;
+
+        if (!prefill_key.empty() && cached_prefill_ && cached_prefill_->key == prefill_key
+            && cached_prefill_->positive && (!do_true_cfg || cached_prefill_->negative))
         {
-            transformer_ok = negative_transformer.prepare_edit(condition_latents, negative_text, negative_text_slots, image_shapes, sigmas[0], control_context);
-            if (!transformer_ok)
-                fprintf(stderr, "edit negative transformer prefix prefill failed\n");
+            prefill_cache_hit = true;
+            pos_tr = cached_prefill_->positive.get();
+            neg_tr = cached_prefill_->negative.get();
         }
+        else
+        {
+            clear_prefill_cache();
+            const Clock::time_point prefill_begin = Clock::now();
+            local_pos.reset(new QwenTransformer(models(), config_, text_tokens, target_tokens));
+            transformer_ok = local_pos->prepare_edit(condition_latents, text, text_slots, image_shapes, sigmas[0], control_context);
+            if (!transformer_ok)
+                log_message(LogLevel::Error, "edit", "positive transformer prefix prefill failed");
+            if (transformer_ok && do_true_cfg)
+            {
+                local_neg.reset(new QwenTransformer(models(), config_, negative_text_tokens, target_tokens));
+                transformer_ok = local_neg->prepare_edit(condition_latents, negative_text, negative_text_slots, image_shapes, sigmas[0], control_context);
+                if (!transformer_ok)
+                    log_message(LogLevel::Error, "edit", "negative transformer prefix prefill failed");
+            }
+            prefill_ms = elapsed_ms(prefill_begin);
+            pos_tr = local_pos.get();
+            neg_tr = local_neg.get();
+        }
+
+        const Clock::time_point denoise_begin = Clock::now();
         for (int b = 0; b < request.batch && transformer_ok; b++)
         {
             ncnn::Mat target_latents(kLatent, target_tokens);
@@ -517,21 +653,28 @@ bool QwenImageEditPipeline::generate(const EditRequest& request, EditTimings* ti
 
             for (int z = 0; z < steps; z++)
             {
-                if (models_.transformer_lora)
-                    models_.transformer_lora->set_step(z);
-                ncnn::Mat noise;
-                if (!positive_transformer.run_edit(target_latents, sigmas[z], noise))
+                if (is_cancelled())
                 {
-                    fprintf(stderr, "edit transformer failed at step %d of image %d\n", z, b);
+                    log_message(LogLevel::Info, "edit", "cancelled at step %d/%d img=%d/%d", z + 1, steps, b + 1, request.batch);
+                    transformer_ok = false;
+                    break;
+                }
+                const Clock::time_point step_begin = Clock::now();
+                if (models().transformer_lora)
+                    models().transformer_lora->set_step(z);
+                ncnn::Mat noise;
+                if (!pos_tr->run_edit(target_latents, sigmas[z], noise))
+                {
+                    log_message(LogLevel::Error, "edit", "transformer failed at step %d of image %d", z, b);
                     transformer_ok = false;
                     break;
                 }
                 if (do_true_cfg)
                 {
                     ncnn::Mat negative_noise;
-                    if (!negative_transformer.run_edit(target_latents, sigmas[z], negative_noise) || negative_noise.w != noise.w || negative_noise.h != noise.h)
+                    if (!neg_tr->run_edit(target_latents, sigmas[z], negative_noise) || negative_noise.w != noise.w || negative_noise.h != noise.h)
                     {
-                        fprintf(stderr, "edit negative transformer failed at step %d of image %d\n", z, b);
+                        log_message(LogLevel::Error, "edit", "negative transformer failed at step %d of image %d", z, b);
                         transformer_ok = false;
                         break;
                     }
@@ -542,28 +685,68 @@ bool QwenImageEditPipeline::generate(const EditRequest& request, EditTimings* ti
                 const float dt = sigmas[z + 1] - sigmas[z];
                 for (size_t i = 0; i < (size_t)target_latents.w * target_latents.h; i++)
                     target_latents[i] += dt * noise[i];
-                if (request.batch > 1 && !request.output.empty())
-                {
-                    fprintf(stderr, "step %d/%d of image %d/%d done\n", z + 1, steps, b + 1, request.batch);
-                }
-                else
-                {
-                    fprintf(stderr, "step %d/%d done\n", z + 1, steps);
-                }
+                log_message(LogLevel::Info, "edit", "step %d/%d img=%d/%d ms=%.1f", z + 1, steps, b + 1, request.batch, elapsed_ms(step_begin));
             }
             if (transformer_ok)
                 batch_latents[b] = std::move(target_latents);
         }
+        denoise_ms = elapsed_ms(denoise_begin);
+
+        // Adaptively retain prefix KV cache across repeated requests based on live GPU memory budget:
+        // keep transformer weights + KV cache + 3.0 GiB headroom (VAE decoder + tiled workspace).
+        const uint64_t est_kv_bytes = (uint64_t)(prefix_tokens + negative_prefix_tokens) * (4096ULL * 4ULL) * 32ULL;
+        const uint64_t vae_headroom = 3072ULL * 1024 * 1024;
+        uint64_t max_cached_prefill_bytes = 0;
+        if (config_.use_kvcache_in_host_memory)
+        {
+            max_cached_prefill_bytes = 8192ULL * 1024 * 1024;
+        }
+        else
+        {
+            uint64_t tr_weights = 0;
+            get_transformer_weight_size(paths_, tr_weights, request.controlnet_path, request.lora_path);
+            const uint64_t reserved = tr_weights + vae_headroom;
+            if (config_.gpu_memory_budget > reserved)
+                max_cached_prefill_bytes = config_.gpu_memory_budget - reserved;
+        }
+        if (transformer_ok && !prefill_cache_hit && !prefill_key.empty() && est_kv_bytes <= max_cached_prefill_bytes)
+        {
+            std::unique_ptr<CachedEditPrefill> entry(new CachedEditPrefill());
+            entry->key = prefill_key;
+            entry->positive = std::move(local_pos);
+            entry->negative = std::move(local_neg);
+            cached_prefill_ = std::move(entry);
+        }
     }
+    log_message(
+        LogLevel::Info,
+        "edit",
+        "size=%dx%d steps=%d batch=%d cfg=%.2f cond_cache=%s prefill_cache=%s prefill_ms=%.1f denoise_ms=%.1f (%.1f ms/step)",
+        request.width,
+        request.height,
+        steps,
+        request.batch,
+        do_true_cfg ? request.guidance_scale : 1.0f,
+        condition_cache_hit ? "hit" : "miss",
+        prefill_cache_hit ? "hit" : "miss",
+        prefill_ms,
+        denoise_ms,
+        steps > 0 && request.batch > 0 ? denoise_ms / (steps * request.batch) : 0.0);
     if (config_.keep_resident)
-        models_.clear_transformer_workspace();
+        models().clear_transformer_workspace();
     else
-        models_.unload_transformer();
+        models().unload_transformer();
     if (!transformer_ok)
         return false;
     if (timings) timings->transformer_ms = elapsed_ms(transformer_begin);
 
-    if (!models_.load_vae_decoder(paths_, config_))
+    if (is_cancelled())
+    {
+        log_message(LogLevel::Info, "edit", "cancelled before VAE decode");
+        return false;
+    }
+
+    if (!models().load_vae_decoder(paths_, config_))
     {
         fprintf(stderr, "edit VAE decoder graph load failed\n");
         return false;
@@ -571,7 +754,7 @@ bool QwenImageEditPipeline::generate(const EditRequest& request, EditTimings* ti
     double vae_decoder_ms = 0.0;
     bool vae_decode_ok = true;
     {
-        QwenVaeDecoder decoder(*models_.vae_decoder, config_);
+        QwenVaeDecoder decoder(*models().vae_decoder, config_);
         for (int b = 0; b < request.batch; b++)
         {
             ncnn::Mat image;
@@ -611,11 +794,18 @@ bool QwenImageEditPipeline::generate(const EditRequest& request, EditTimings* ti
         }
     }
     if (!config_.keep_resident)
-        models_.unload_vae_decoder();
+        models().unload_vae_decoder();
     if (!vae_decode_ok)
         return false;
     if (timings) timings->vae_decoder_ms = vae_decoder_ms;
-    if (timings) timings->total_ms = elapsed_ms(vision_begin);
+    const double total_ms = elapsed_ms(pipeline_begin);
+    if (timings) timings->total_ms = total_ms;
+    log_message(
+        LogLevel::Info,
+        "edit",
+        "done vae_dec_ms=%.1f total_ms=%.1f",
+        vae_decoder_ms,
+        total_ms);
     return true;
 }
 }

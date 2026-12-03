@@ -1,12 +1,17 @@
 // qwen-image implemented with ncnn library
 
 #pragma once
+#include <atomic>
 #include <cstdint>
+#include <deque>
+#include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "models.h"
 #include "text_encoder.h"
+#include "tokenizer.h"
 
 namespace qwenimage {
 struct GenerateRequest
@@ -31,6 +36,7 @@ struct GenerateRequest
     float control_scale = 1.f;
     int batch = 1;
     uint64_t seed = 0;
+    const std::atomic<bool>* cancel_flag = nullptr;
 };
 struct GenerateTimings
 {
@@ -44,15 +50,42 @@ class QwenImagePipeline
 public:
     bool load(const std::string& model_dir, RuntimeConfig config, std::string* error = nullptr);
     bool generate(const GenerateRequest& request, GenerateTimings* timings = nullptr);
-    void unload() { models_.unload_all(); }
-    bool has_loaded_models() const { return models_.has_loaded_models(); }
+    void set_shared_models(std::shared_ptr<QwenModelSet> shared)
+    {
+        clear_text_cache();
+        models_ptr_ = shared ? std::move(shared) : std::make_shared<QwenModelSet>();
+    }
+    void unload()
+    {
+        models().unload_all();
+        clear_text_cache();
+    }
+    void clear_text_cache()
+    {
+        text_cache_.clear();
+        text_cache_order_.clear();
+    }
+    bool has_loaded_models() const { return models().has_loaded_models(); }
     const RuntimeConfig& config() const { return config_; }
 private:
+    struct CachedTextCondition
+    {
+        ncnn::Mat text_embeds;
+        ncnn::Mat negative_text_embeds;
+        int valid_output_tokens = 0;
+        int negative_valid_output_tokens = 0;
+    };
+    QwenModelSet& models() { return *models_ptr_; }
+    const QwenModelSet& models() const { return *models_ptr_; }
+
     std::string model_dir_;
     bool turbo_ = false;
     RuntimeConfig config_;
     ModelPaths paths_;
-    QwenModelSet models_;
+    std::shared_ptr<QwenModelSet> models_ptr_ = std::make_shared<QwenModelSet>();
+    std::unique_ptr<QwenBpeTokenizer> tokenizer_;
+    std::unordered_map<std::string, CachedTextCondition> text_cache_;
+    std::deque<std::string> text_cache_order_;
     TextEncoderConfig text_config_;
     int width_ = 0;
     int height_ = 0;

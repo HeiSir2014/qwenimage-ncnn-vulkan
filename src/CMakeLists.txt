@@ -62,4 +62,7 @@ target_compile_definitions(qwenimage_c PRIVATE QWENIMAGE_C_API_EXPORTS)
 target_link_libraries(qwenimage_c PRIVATE qwenimage_core)
 
 include(GNUInstallDirs)
-install(TARGETS qwenimage-ncnn-vulkan qwenimage_c RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(TARGETS qwenimage-ncnn-vulkan qwenimage_c
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+    LIBRARY DESTINATION ${CMAKE_INSTALL_BINDIR}
+)

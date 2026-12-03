@@ -2,11 +2,16 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstdint>
+#include <deque>
+#include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "models.h"
+#include "transformer.h"
 
 namespace qwenimage {
 struct EditPreparedImage
@@ -73,6 +78,10 @@ struct EditRequest
     float control_scale = 1.f;
     int batch = 1;
     uint64_t seed = 0;
+    // Optional conditioning cache key for resident multi-image / repeated-prompt reuse.
+    std::string cache_key;
+    bool use_cached_condition = false;
+    const std::atomic<bool>* cancel_flag = nullptr;
 };
 
 struct EditTimings
@@ -90,14 +99,63 @@ class QwenImageEditPipeline
 public:
     bool load(const std::string& model_dir, RuntimeConfig config, std::string* error = nullptr);
     bool generate(const EditRequest& request, EditTimings* timings = nullptr);
-    void unload() { models_.unload_all(); }
-    bool has_loaded_models() const { return models_.has_loaded_models(); }
+    void set_shared_models(std::shared_ptr<QwenModelSet> shared)
+    {
+        clear_condition_cache();
+        models_ptr_ = shared ? std::move(shared) : std::make_shared<QwenModelSet>();
+    }
+    bool has_cached_condition(const std::string& key) const
+    {
+        return !key.empty() && condition_cache_.find(key) != condition_cache_.end();
+    }
+    void clear_condition_cache()
+    {
+        condition_cache_.clear();
+        condition_cache_order_.clear();
+        clear_prefill_cache();
+    }
+    void clear_prefill_cache()
+    {
+        cached_prefill_.reset();
+    }
+    void unload()
+    {
+        clear_prefill_cache();
+        models().unload_all();
+        clear_condition_cache();
+    }
+    bool has_loaded_models() const { return models().has_loaded_models(); }
 private:
+    struct CachedEditCondition
+    {
+        int prefix_tokens = 0;
+        int negative_prefix_tokens = 0;
+        int text_tokens = 0;
+        int negative_text_tokens = 0;
+        ncnn::Mat text;
+        std::vector<unsigned char> text_slots;
+        ncnn::Mat negative_text;
+        std::vector<unsigned char> negative_text_slots;
+        ncnn::Mat condition_latents;
+        std::vector<TransformerImageShape> image_shapes;
+    };
+    struct CachedEditPrefill
+    {
+        std::string key;
+        std::unique_ptr<QwenTransformer> positive;
+        std::unique_ptr<QwenTransformer> negative;
+    };
+    QwenModelSet& models() { return *models_ptr_; }
+    const QwenModelSet& models() const { return *models_ptr_; }
+
     std::string model_dir_;
     bool turbo_ = false;
     RuntimeConfig config_;
     ModelPaths paths_;
-    QwenModelSet models_;
+    std::shared_ptr<QwenModelSet> models_ptr_ = std::make_shared<QwenModelSet>();
+    std::unordered_map<std::string, CachedEditCondition> condition_cache_;
+    std::deque<std::string> condition_cache_order_;
+    std::unique_ptr<CachedEditPrefill> cached_prefill_;
     bool loaded_ = false;
 };
 }

@@ -87,12 +87,24 @@ typedef struct qi_generate_result
     qi_timings_t timings;
 } qi_generate_result_t;
 
+typedef enum qi_log_level
+{
+    QI_LOG_DEBUG = 0,
+    QI_LOG_INFO = 1,
+    QI_LOG_WARN = 2,
+    QI_LOG_ERROR = 3
+} qi_log_level_t;
+
+typedef void (*qi_log_cb)(int32_t level, const char* tag, const char* message, void* user_data);
 typedef void (*qi_progress_cb)(int32_t step, int32_t total_steps, void* user_data);
+
+QI_API void qi_set_log_callback(qi_log_cb cb, void* user_data);
 
 QI_API qi_engine_t* qi_engine_create(const qi_engine_config_t* config, char* err_buf, size_t err_buf_size);
 QI_API void qi_engine_destroy(qi_engine_t* engine);
 QI_API void qi_engine_unload(qi_engine_t* engine);
 QI_API int32_t qi_engine_is_loaded(qi_engine_t* engine);
+QI_API void qi_engine_cancel(qi_engine_t* engine);
 
 QI_API int32_t qi_engine_generate(
     qi_engine_t* engine,
