@@ -32,6 +32,8 @@ set(QWENIMAGE_CORE_SOURCES
     edit_pipeline.cpp
     controlnet.cpp
     edit_input.cpp
+    birefnet.cpp
+    birefnet_vulkan_ops.cpp
 )
 
 add_library(qwenimage_core STATIC ${QWENIMAGE_CORE_SOURCES})
@@ -50,6 +52,9 @@ target_include_directories(qwenimage_core PUBLIC
 )
 target_link_directories(qwenimage_core PUBLIC ${CMAKE_BINARY_DIR}/deps-install/lib)
 target_link_libraries(qwenimage_core PUBLIC ${QWENIMAGE_LINK_LIBRARIES})
+if(APPLE)
+    target_link_libraries(qwenimage_core PUBLIC "-framework Accelerate")
+endif()
 if(TARGET deps-libpng)
     add_dependencies(qwenimage_core deps-libpng deps-libjpeg-turbo deps-libwebp deps-zlib-ng)
 endif()

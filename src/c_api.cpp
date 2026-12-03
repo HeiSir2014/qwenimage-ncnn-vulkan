@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "gpu.h"
+#include "birefnet.h"
 #include "edit_input.h"
 #include "edit_pipeline.h"
 #include "image_io.h"
@@ -614,6 +615,201 @@ QI_API void qi_result_free(qi_generate_result_t* result)
         result->images = nullptr;
     }
     result->image_count = 0;
+}
+
+/* ── BiRefNet_dynamic Cutout Engine C ABI ────────────────────────────────── */
+
+struct qi_cutout_engine
+{
+    std::mutex mu;
+    std::unique_ptr<BiRefNetEngine> impl;
+};
+
+QI_API qi_cutout_engine_t* qi_cutout_create(const qi_cutout_config_t* config, char* err_buf, size_t err_buf_size)
+{
+    auto write_err = [&](const std::string& msg) {
+        if (err_buf && err_buf_size > 0)
+        {
+            std::snprintf(err_buf, err_buf_size, "%s", msg.c_str());
+        }
+    };
+
+    if (!config || !config->model_dir || !*config->model_dir)
+    {
+        write_err("qi_cutout_create: model_dir is required");
+        return nullptr;
+    }
+
+    retain_gpu();
+
+    BiRefNetConfig cfg;
+    cfg.model_dir = config->model_dir;
+    cfg.gpu_id = config->gpu_id;
+    cfg.num_threads = config->num_threads;
+    cfg.keep_resident = config->keep_resident != 0;
+
+    auto eng = std::make_unique<qi_cutout_engine>();
+    eng->impl = std::make_unique<BiRefNetEngine>(cfg);
+
+    std::string err;
+    if (!eng->impl->validate_files(err))
+    {
+        eng->impl.reset();
+        release_gpu();
+        write_err(err);
+        return nullptr;
+    }
+
+    return eng.release();
+}
+
+QI_API void qi_cutout_destroy(qi_cutout_engine_t* engine)
+{
+    if (!engine)
+        return;
+    {
+        std::lock_guard<std::mutex> lock(engine->mu);
+        if (engine->impl)
+        {
+            engine->impl->unload();
+            engine->impl.reset();
+        }
+    }
+    delete engine;
+    release_gpu();
+}
+
+QI_API void qi_cutout_unload(qi_cutout_engine_t* engine)
+{
+    if (!engine)
+        return;
+    std::lock_guard<std::mutex> lock(engine->mu);
+    if (engine->impl)
+        engine->impl->unload();
+}
+
+QI_API int32_t qi_cutout_is_loaded(qi_cutout_engine_t* engine)
+{
+    if (!engine)
+        return 0;
+    std::lock_guard<std::mutex> lock(engine->mu);
+    return (engine->impl && engine->impl->is_loaded()) ? 1 : 0;
+}
+
+QI_API int32_t qi_cutout_run(
+    qi_cutout_engine_t* engine,
+    const qi_cutout_request_t* request,
+    qi_cutout_result_t* out_result
+)
+{
+    if (!out_result)
+        return -1;
+    std::memset(out_result, 0, sizeof(*out_result));
+
+    auto fail = [&](int32_t code, const std::string& msg) -> int32_t {
+        out_result->status_code = code;
+        out_result->error_message = dup_cstr(msg);
+        return code;
+    };
+
+    if (!engine || !request)
+        return fail(-1, "qi_cutout_run: invalid null engine or request");
+    if (!request->image_data || request->image_size == 0)
+        return fail(-2, "qi_cutout_run: empty image_data");
+
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+    try
+    {
+#endif
+    std::lock_guard<std::mutex> lock(engine->mu);
+    if (!engine->impl)
+        return fail(-3, "qi_cutout_run: engine not initialized");
+
+    BiRefNetRequest breq;
+    breq.image_data = request->image_data;
+    breq.image_size = request->image_size;
+    breq.bg = (request->bg && *request->bg) ? request->bg : "white";
+    breq.output_format = (request->output_format && *request->output_format) ? request->output_format : "";
+    breq.return_mask = request->return_mask != 0;
+
+    BiRefNetOutput bout;
+    std::string err;
+    if (!engine->impl->run(breq, bout, err))
+        return fail(-4, err.empty() ? "cutout inference failed" : err);
+
+    uint8_t* img_buf = static_cast<uint8_t*>(std::malloc(bout.image_bytes.size()));
+    if (!img_buf)
+        return fail(-5, "out of memory allocating cutout image buffer");
+    std::memcpy(img_buf, bout.image_bytes.data(), bout.image_bytes.size());
+
+    uint8_t* mask_buf = nullptr;
+    if (!bout.mask_bytes.empty())
+    {
+        mask_buf = static_cast<uint8_t*>(std::malloc(bout.mask_bytes.size()));
+        if (!mask_buf)
+        {
+            std::free(img_buf);
+            return fail(-5, "out of memory allocating cutout mask buffer");
+        }
+        std::memcpy(mask_buf, bout.mask_bytes.data(), bout.mask_bytes.size());
+    }
+
+    out_result->status_code = 0;
+    out_result->image_data = img_buf;
+    out_result->image_size = bout.image_bytes.size();
+    out_result->content_type = dup_cstr(bout.content_type);
+    out_result->mask_data = mask_buf;
+    out_result->mask_size = bout.mask_bytes.size();
+    out_result->width = bout.width;
+    out_result->height = bout.height;
+    out_result->foreground_ratio = bout.foreground_ratio;
+    out_result->timings.load_ms = bout.timings.load_ms;
+    out_result->timings.preprocess_ms = bout.timings.preprocess_ms;
+    out_result->timings.bb_full_ms = bout.timings.bb_full_ms;
+    out_result->timings.bb_half_ms = bout.timings.bb_half_ms;
+    out_result->timings.decoder_ms = bout.timings.decoder_ms;
+    out_result->timings.postprocess_ms = bout.timings.postprocess_ms;
+    out_result->timings.total_ms = bout.timings.total_ms;
+    return 0;
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+    }
+    catch (const std::exception& e)
+    {
+        return fail(-99, std::string("unhandled C++ exception: ") + e.what());
+    }
+    catch (...)
+    {
+        return fail(-99, "unhandled unknown C++ exception");
+    }
+#endif
+}
+
+QI_API void qi_cutout_result_free(qi_cutout_result_t* result)
+{
+    if (!result)
+        return;
+    if (result->error_message)
+    {
+        std::free(result->error_message);
+        result->error_message = nullptr;
+    }
+    if (result->image_data)
+    {
+        std::free(result->image_data);
+        result->image_data = nullptr;
+    }
+    if (result->content_type)
+    {
+        std::free(result->content_type);
+        result->content_type = nullptr;
+    }
+    if (result->mask_data)
+    {
+        std::free(result->mask_data);
+        result->mask_data = nullptr;
+    }
+    result->image_size = 0;
+    result->mask_size = 0;
 }
 
 } // extern "C"

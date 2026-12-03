@@ -116,6 +116,64 @@ QI_API int32_t qi_engine_generate(
 
 QI_API void qi_result_free(qi_generate_result_t* result);
 
+/* ── BiRefNet_dynamic Cutout Engine C ABI ────────────────────────────────── */
+
+typedef struct qi_cutout_engine qi_cutout_engine_t;
+
+typedef struct qi_cutout_config
+{
+    const char* model_dir;     // Path to BiRefNet model dir (5 ncnn files)
+    int32_t gpu_id;            // -1 = CPU, >=0 = Vulkan GPU index, 233 = auto
+    int32_t num_threads;       // 0 = auto (8)
+    int32_t keep_resident;     // 1 = keep loaded nets resident across calls
+} qi_cutout_config_t;
+
+typedef struct qi_cutout_request
+{
+    const uint8_t* image_data; // Encoded JPEG/PNG/WebP bytes
+    size_t image_size;
+    const char* bg;            // "white" (default) or "transparent"
+    const char* output_format; // NULL/empty = auto, or "jpeg"/"png"/"webp"
+    int32_t return_mask;       // 1 = also populate mask_data (grayscale PNG)
+} qi_cutout_request_t;
+
+typedef struct qi_cutout_timings
+{
+    double load_ms;
+    double preprocess_ms;
+    double bb_full_ms;
+    double bb_half_ms;
+    double decoder_ms;
+    double postprocess_ms;
+    double total_ms;
+} qi_cutout_timings_t;
+
+typedef struct qi_cutout_result
+{
+    int32_t status_code;       // 0 = OK, non-zero = error
+    char* error_message;       // NULL on success
+    uint8_t* image_data;
+    size_t image_size;
+    char* content_type;        // "image/jpeg", "image/png", or "image/webp"
+    uint8_t* mask_data;        // NULL unless return_mask == 1
+    size_t mask_size;
+    int32_t width;
+    int32_t height;
+    float foreground_ratio;
+    qi_cutout_timings_t timings;
+} qi_cutout_result_t;
+
+QI_API qi_cutout_engine_t* qi_cutout_create(const qi_cutout_config_t* config, char* err_buf, size_t err_buf_size);
+QI_API void qi_cutout_destroy(qi_cutout_engine_t* engine);
+QI_API void qi_cutout_unload(qi_cutout_engine_t* engine);
+QI_API int32_t qi_cutout_is_loaded(qi_cutout_engine_t* engine);
+QI_API int32_t qi_cutout_run(
+    qi_cutout_engine_t* engine,
+    const qi_cutout_request_t* request,
+    qi_cutout_result_t* out_result
+);
+QI_API void qi_cutout_result_free(qi_cutout_result_t* result);
+
 #ifdef __cplusplus
 }
 #endif

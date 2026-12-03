@@ -418,7 +418,9 @@ bool encode_png_memory(int width, int height, int channels, const unsigned char*
     }
     png_set_write_fn(png_ptr, &out, png_vec_write_cb, png_vec_flush_cb);
     png_set_IHDR(png_ptr, info_ptr, width, height, 8,
-                 channels == 4 ? PNG_COLOR_TYPE_RGBA : PNG_COLOR_TYPE_RGB,
+                 channels == 4 ? PNG_COLOR_TYPE_RGBA
+                 : channels == 1 ? PNG_COLOR_TYPE_GRAY
+                                 : PNG_COLOR_TYPE_RGB,
                  PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_BASE, PNG_FILTER_TYPE_BASE);
     png_write_info(png_ptr, info_ptr);
     png_write_image(png_ptr, row_ptrs.data());
@@ -522,6 +524,102 @@ bool encode_rgba_float_to_memory(ncnn::Mat& image, const std::string& format, st
     }
 
     return encode_png_memory(width, height, 4, pixels.data(), out);
+}
+
+bool decode_rgb_from_memory(const uint8_t* data, size_t size, QwenRgbImage& image)
+{
+    if (!data || size == 0)
+        return false;
+
+    int width = 0;
+    int height = 0;
+    int channels = 0;
+    unsigned char* pixels = nullptr;
+    bool is_webp = false;
+
+    const bool looks_jpeg = size >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF;
+    const bool looks_png = size >= 8 && std::memcmp(data, "\x89PNG\r\n\x1a\n", 8) == 0;
+    const bool looks_webp = size >= 12 && std::memcmp(data, "RIFF", 4) == 0 && std::memcmp(data + 8, "WEBP", 4) == 0;
+
+    if (looks_jpeg)
+        pixels = jpeg_load(data, (int)size, &width, &height, &channels);
+    else if (looks_png)
+        pixels = png_load(data, (int)size, &width, &height, &channels);
+    else if (looks_webp)
+    {
+        pixels = webp_load(data, (int)size, &width, &height, &channels);
+        is_webp = pixels != nullptr;
+    }
+
+    if (!pixels)
+        pixels = png_load(data, (int)size, &width, &height, &channels);
+    if (!pixels)
+        pixels = jpeg_load(data, (int)size, &width, &height, &channels);
+    if (!pixels)
+    {
+        pixels = webp_load(data, (int)size, &width, &height, &channels);
+        is_webp = pixels != nullptr;
+    }
+    if (!pixels || width <= 0 || height <= 0 || channels <= 0)
+    {
+        if (pixels) std::free(pixels);
+        return false;
+    }
+
+#if _WIN32
+    const bool bgr = is_webp;
+#else
+    const bool bgr = false;
+#endif
+    if (channels >= 3)
+    {
+        assign_rgb(pixels, width, height, channels, image, bgr);
+    }
+    else
+    {
+        image.width = width;
+        image.height = height;
+        image.rgb.resize((size_t)width * height * 3);
+        for (int y = 0; y < height; y++)
+        {
+            for (int x = 0; x < width; x++)
+            {
+                const unsigned char v = pixels[((size_t)y * width + x) * channels];
+                unsigned char* dst = image.rgb.data() + ((size_t)y * width + x) * 3;
+                dst[0] = v;
+                dst[1] = v;
+                dst[2] = v;
+            }
+        }
+    }
+    std::free(pixels);
+    return true;
+}
+
+bool encode_pixels_to_memory(const uint8_t* pixels, int width, int height, int channels, const std::string& format, std::vector<uint8_t>& out)
+{
+    if (!pixels || width <= 0 || height <= 0 || (channels != 1 && channels != 3 && channels != 4))
+        return false;
+
+    const std::string ext = lowercase_path(format);
+    if ((ext == "jpg" || ext == "jpeg") && channels == 3)
+        return encode_jpeg_memory(width, height, pixels, out);
+
+    if (ext == "webp" && channels == 4)
+    {
+        uint8_t* webp_buf = nullptr;
+        const size_t webp_size = WebPEncodeLosslessRGBA(pixels, width, height, width * 4, &webp_buf);
+        if (!webp_buf || webp_size == 0)
+        {
+            if (webp_buf) WebPFree(webp_buf);
+            return false;
+        }
+        out.assign(webp_buf, webp_buf + webp_size);
+        WebPFree(webp_buf);
+        return true;
+    }
+
+    return encode_png_memory(width, height, channels, pixels, out);
 }
 
 } // namespace qwenimage
