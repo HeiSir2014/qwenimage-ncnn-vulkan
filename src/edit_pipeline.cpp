@@ -833,8 +833,15 @@ bool QwenImageEditPipeline::generate(const EditRequest& request, EditTimings* ti
             if (vae_encode_ok && !request.controlnet_path.empty())
                 vae_encode_ok = encode_control_context(encoder, request.control_image_path, request.width, request.height, control_context);
         }
-        if (!config_.keep_resident)
+        if (!config_.keep_resident || (!request.encode_only && config_.use_kvcache_in_host_memory))
             models().unload_vae_encoder();
+    }
+
+    if (!request.encode_only && config_.keep_resident && config_.use_kvcache_in_host_memory
+        && config_.gpu_memory_budget < (18ULL * 1024 * 1024 * 1024))
+    {
+        models().unload_vision_encoder();
+        models().unload_vae_encoder();
     }
 
     if (!vae_encode_ok)

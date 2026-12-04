@@ -162,7 +162,15 @@ bool configure_auto_low_vram(RuntimeConfig& config, int width, int height, int p
         device = ncnn::get_default_gpu_index();
     const ncnn::VulkanDevice* vkdev = ncnn::get_gpu_device(device);
     const uint64_t mib = 1024 * 1024;
-    const uint64_t budget = get_gpu_memory_budget(config, vkdev);
+    const uint64_t raw_budget = get_gpu_memory_budget(config, vkdev);
+    const bool separate_host = has_separate_host_heap(vkdev);
+    // Reserve realistic headroom for OS/display compositor, Vulkan allocator fragmentation,
+    // and sibling resident modules (VAE/Vision/Cutout) so borderline cases (e.g. 15.18GB vs 15.29GB)
+    // spill prefix KV cache cleanly to host instead of crashing mid-prefill with Vulkan OOM.
+    const uint64_t headroom = separate_host
+        ? (config.keep_resident ? 1536 * mib : 1024 * mib)
+        : 512 * mib;
+    const uint64_t budget = raw_budget > headroom * 2 ? raw_budget - headroom : raw_budget;
     const uint64_t both_prefixes = (uint64_t)prefix_tokens + negative_prefix_tokens;
     const uint64_t branches = negative_prefix_tokens > 0 ? 2 : 1;
     const uint64_t hidden_row = 4096 * 2;
@@ -181,13 +189,14 @@ bool configure_auto_low_vram(RuntimeConfig& config, int width, int height, int p
         return false;
     const uint64_t estimate = transformer_weights + prefix_cache + workspace;
     uint64_t selected = 0;
-    const bool fits = select_transformer_memory(config, budget, has_separate_host_heap(vkdev), transformer_weights, prefix_cache, upload_cache, workspace, selected);
+    const bool fits = select_transformer_memory(config, budget, separate_host, transformer_weights, prefix_cache, upload_cache, workspace, selected);
     auto megabytes = [&](uint64_t bytes) { return (unsigned long long)(bytes / mib + (bytes % mib != 0)); };
     log_message(
         LogLevel::Info,
         "vram",
-        "low_vram=%d heap=%lluMB est_transformer=%lluMB prefix_cache=%lluMB kv_loc=%s working=%lluMB",
+        "low_vram=%d heap=%lluMB eff_budget=%lluMB est_transformer=%lluMB prefix_cache=%lluMB kv_loc=%s working=%lluMB",
         config.use_weights_in_host_memory ? 1 : 0,
+        megabytes(raw_budget),
         megabytes(budget),
         megabytes(estimate),
         megabytes(prefix_cache),
