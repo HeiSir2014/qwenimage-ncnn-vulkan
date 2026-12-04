@@ -15,7 +15,22 @@ enum class DiskCacheKind : uint32_t
     VisionFeatures = 1,
     VaeLatent = 2,
     EditCondition = 3,
+    TextCondition = 4,
 };
+
+// In-memory binary serialization (QIC1 format) for distributed encode -> denoise transfer.
+bool serialize_cache_blob(
+    DiskCacheKind kind,
+    const std::vector<uint8_t>& meta,
+    const std::vector<ncnn::Mat>& mats,
+    std::vector<uint8_t>& out_blob);
+
+bool deserialize_cache_blob(
+    const uint8_t* data,
+    size_t size,
+    DiskCacheKind expected_kind,
+    std::vector<uint8_t>& meta_out,
+    std::vector<ncnn::Mat>& mats_out);
 
 // Lightweight 128-bit dual-lane FNV-1a content hasher (hex string output)
 class ContentHasher

@@ -56,6 +56,7 @@ const char* kind_prefix(DiskCacheKind kind)
     case DiskCacheKind::VisionFeatures: return "l1_vis_";
     case DiskCacheKind::VaeLatent: return "l1_vae_";
     case DiskCacheKind::EditCondition: return "l2_cnd_";
+    case DiskCacheKind::TextCondition: return "l2_txt_";
     }
     return "qi_";
 }
@@ -515,6 +516,219 @@ void DiskLruCache::evict_if_needed(const std::string& protect_path) const
         if (!rm_ec)
             total_bytes = total_bytes > f.size ? (total_bytes - f.size) : 0;
     }
+}
+
+bool serialize_cache_blob(
+    DiskCacheKind kind,
+    const std::vector<uint8_t>& meta,
+    const std::vector<ncnn::Mat>& mats,
+    std::vector<uint8_t>& out_blob)
+{
+    out_blob.clear();
+    if (mats.size() > 64 || meta.size() > (16U * 1024U * 1024U))
+        return false;
+
+    constexpr uint64_t kMaxMatPayloadBytes = 512ULL * 1024ULL * 1024ULL;
+    size_t total_size = sizeof(DiskCacheHeader) + meta.size();
+    std::vector<DiskMatHeader> mat_headers(mats.size());
+    for (size_t i = 0; i < mats.size(); i++)
+    {
+        const ncnn::Mat& m = mats[i];
+        DiskMatHeader& mh = mat_headers[i];
+        if (!m.empty())
+        {
+            mh.dims = m.dims;
+            mh.w = m.w;
+            mh.h = m.h;
+            mh.d = m.d;
+            mh.c = m.c;
+            mh.elemsize = static_cast<uint32_t>(m.elemsize);
+            if (m.dims == 1)
+                mh.payload_bytes = static_cast<uint64_t>(m.w) * m.elemsize;
+            else if (m.dims == 2)
+                mh.payload_bytes = static_cast<uint64_t>(m.w) * m.h * m.elemsize;
+            else if (m.dims == 3)
+                mh.payload_bytes = static_cast<uint64_t>(m.w) * m.h * m.c * m.elemsize;
+            else
+                mh.payload_bytes = static_cast<uint64_t>(m.total()) * m.elemsize;
+            if (mh.payload_bytes > kMaxMatPayloadBytes)
+                return false;
+        }
+        total_size += sizeof(DiskMatHeader) + static_cast<size_t>(mh.payload_bytes);
+    }
+
+    out_blob.reserve(total_size);
+    auto append_bytes = [&](const void* p, size_t n) {
+        if (n == 0)
+            return;
+        const auto* b = static_cast<const uint8_t*>(p);
+        out_blob.insert(out_blob.end(), b, b + n);
+    };
+
+    DiskCacheHeader hdr;
+    hdr.kind = static_cast<uint32_t>(kind);
+    hdr.mat_count = static_cast<uint32_t>(mats.size());
+    hdr.meta_bytes = static_cast<uint32_t>(meta.size());
+    append_bytes(&hdr, sizeof(hdr));
+    if (!meta.empty())
+        append_bytes(meta.data(), meta.size());
+
+    for (size_t i = 0; i < mats.size(); i++)
+    {
+        const ncnn::Mat& m = mats[i];
+        const DiskMatHeader& mh = mat_headers[i];
+        append_bytes(&mh, sizeof(mh));
+        if (m.empty())
+            continue;
+        if (m.dims == 1)
+        {
+            append_bytes(m.data, static_cast<size_t>(m.w) * m.elemsize);
+        }
+        else if (m.dims == 2)
+        {
+            const size_t row_bytes = static_cast<size_t>(m.w) * m.elemsize;
+            for (int y = 0; y < m.h; y++)
+                append_bytes(m.row(y), row_bytes);
+        }
+        else if (m.dims == 3)
+        {
+            const size_t row_bytes = static_cast<size_t>(m.w) * m.elemsize;
+            for (int q = 0; q < m.c; q++)
+            {
+                const ncnn::Mat ch = m.channel(q);
+                for (int y = 0; y < m.h; y++)
+                    append_bytes(ch.row(y), row_bytes);
+            }
+        }
+        else
+        {
+            append_bytes(m.data, m.total() * m.elemsize);
+        }
+    }
+    return true;
+}
+
+bool deserialize_cache_blob(
+    const uint8_t* data,
+    size_t size,
+    DiskCacheKind expected_kind,
+    std::vector<uint8_t>& meta_out,
+    std::vector<ncnn::Mat>& mats_out)
+{
+    meta_out.clear();
+    mats_out.clear();
+    if (!data || size < sizeof(DiskCacheHeader))
+        return false;
+
+    size_t off = 0;
+    auto read_bytes = [&](void* dst, size_t n) -> bool {
+        if (n > size - off)
+            return false;
+        if (n > 0)
+        {
+            std::memcpy(dst, data + off, n);
+            off += n;
+        }
+        return true;
+    };
+
+    DiskCacheHeader hdr;
+    if (!read_bytes(&hdr, sizeof(hdr))
+        || hdr.magic != kDiskCacheMagic
+        || hdr.version != kDiskCacheVersion
+        || hdr.kind != static_cast<uint32_t>(expected_kind)
+        || hdr.mat_count > 64
+        || hdr.meta_bytes > (16U * 1024U * 1024U))
+    {
+        return false;
+    }
+
+    meta_out.resize(hdr.meta_bytes);
+    if (!read_bytes(meta_out.data(), hdr.meta_bytes))
+        return false;
+
+    constexpr uint64_t kMaxMatPayloadBytes = 512ULL * 1024ULL * 1024ULL;
+    mats_out.resize(hdr.mat_count);
+    for (uint32_t i = 0; i < hdr.mat_count; i++)
+    {
+        DiskMatHeader mh;
+        if (!read_bytes(&mh, sizeof(mh)))
+            return false;
+        if (mh.dims == 0)
+            continue;
+
+        if (mh.dims < 1 || mh.dims > 4
+            || (mh.elemsize != 1 && mh.elemsize != 2 && mh.elemsize != 4 && mh.elemsize != 8)
+            || mh.payload_bytes == 0 || mh.payload_bytes > kMaxMatPayloadBytes)
+        {
+            return false;
+        }
+        if (mh.w <= 0
+            || (mh.dims >= 2 && mh.h <= 0)
+            || (mh.dims >= 3 && mh.c <= 0)
+            || (mh.dims == 4 && mh.d <= 0))
+        {
+            return false;
+        }
+
+        ncnn::Mat m;
+        if (mh.dims == 1)
+            m.create(mh.w, static_cast<size_t>(mh.elemsize));
+        else if (mh.dims == 2)
+            m.create(mh.w, mh.h, static_cast<size_t>(mh.elemsize));
+        else if (mh.dims == 3)
+            m.create(mh.w, mh.h, mh.c, static_cast<size_t>(mh.elemsize));
+        else if (mh.dims == 4)
+            m.create(mh.w, mh.h, mh.d, mh.c, static_cast<size_t>(mh.elemsize));
+        else
+            return false;
+
+        if (m.empty())
+            return false;
+
+        if (mh.dims == 1)
+        {
+            const uint64_t expected = static_cast<uint64_t>(mh.w) * mh.elemsize;
+            if (mh.payload_bytes != expected || !read_bytes(m.data, static_cast<size_t>(expected)))
+                return false;
+        }
+        else if (mh.dims == 2)
+        {
+            const uint64_t row_bytes = static_cast<uint64_t>(mh.w) * mh.elemsize;
+            if (mh.payload_bytes != row_bytes * static_cast<uint64_t>(mh.h))
+                return false;
+            for (int y = 0; y < mh.h; y++)
+            {
+                if (!read_bytes(m.row(y), static_cast<size_t>(row_bytes)))
+                    return false;
+            }
+        }
+        else if (mh.dims == 3)
+        {
+            const uint64_t row_bytes = static_cast<uint64_t>(mh.w) * mh.elemsize;
+            if (mh.payload_bytes != row_bytes * static_cast<uint64_t>(mh.h) * static_cast<uint64_t>(mh.c))
+                return false;
+            for (int q = 0; q < mh.c; q++)
+            {
+                ncnn::Mat ch = m.channel(q);
+                for (int y = 0; y < mh.h; y++)
+                {
+                    if (!read_bytes(ch.row(y), static_cast<size_t>(row_bytes)))
+                        return false;
+                }
+            }
+        }
+        else
+        {
+            const uint64_t expected = static_cast<uint64_t>(m.total()) * mh.elemsize;
+            if (mh.payload_bytes != expected || !read_bytes(m.data, static_cast<size_t>(expected)))
+                return false;
+        }
+
+        mats_out[i] = std::move(m);
+    }
+
+    return off == size;
 }
 
 } // namespace qwenimage

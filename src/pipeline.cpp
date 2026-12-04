@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <climits>
 
+#include "disk_cache.h"
 #include "image_io.h"
 #include "controlnet.h"
 #include "scheduler.h"
@@ -217,9 +218,11 @@ bool QwenImagePipeline::generate(const GenerateRequest& request, GenerateTimings
     if (do_true_cfg)
         fprintf(stderr, "true_cfg_scale = %g\n", request.guidance_scale);
 
-    const std::string text_cache_key = config_.keep_resident
-        ? (request.prompt + "\x1f" + (do_true_cfg ? request.negative_prompt : std::string()) + "\x1f" + (do_true_cfg ? "1" : "0"))
-        : std::string();
+    const std::string text_cache_key = !request.cache_key.empty()
+        ? request.cache_key
+        : (config_.keep_resident
+            ? (request.prompt + "\x1f" + (do_true_cfg ? request.negative_prompt : std::string()) + "\x1f" + (do_true_cfg ? "1" : "0"))
+            : std::string());
     auto cached_it = !text_cache_key.empty() ? text_cache_.find(text_cache_key) : text_cache_.end();
     const bool text_cache_hit = cached_it != text_cache_.end();
 
@@ -608,6 +611,179 @@ bool QwenImagePipeline::generate(const GenerateRequest& request, GenerateTimings
     const double total_ms = ms_since(text_begin);
     if (timings) timings->total_ms = total_ms;
     log_message(LogLevel::Info, "t2i", "done vae_dec_ms=%.1f total_ms=%.1f", vae_decoder_ms, total_ms);
+    return true;
+}
+
+bool QwenImagePipeline::encode_condition(
+    const GenerateRequest& request,
+    std::vector<uint8_t>& out_blob,
+    std::string& out_cache_key,
+    GenerateTimings* timings)
+{
+    out_blob.clear();
+    out_cache_key.clear();
+    if (!loaded_)
+        return false;
+    if (!models().has_loaded_models())
+    {
+        if (!initialize_memory_budget(config_))
+            return false;
+    }
+
+    const Clock::time_point begin = Clock::now();
+    const bool has_negative_prompt = request.has_negative_prompt || !request.negative_prompt.empty();
+    const bool do_true_cfg = request.guidance_scale > 1.f && has_negative_prompt;
+
+    const std::string cache_key = !request.cache_key.empty()
+        ? request.cache_key
+        : (request.prompt + "\x1f" + (do_true_cfg ? request.negative_prompt : std::string()) + "\x1f" + (do_true_cfg ? "1" : "0"));
+    out_cache_key = cache_key;
+
+    auto cached_it = text_cache_.find(cache_key);
+    ncnn::Mat text_embeds;
+    ncnn::Mat negative_text_embeds;
+    int valid_output_tokens = 0;
+    int negative_valid_output_tokens = 0;
+
+    if (cached_it != text_cache_.end())
+    {
+        text_embeds = cached_it->second.text_embeds;
+        negative_text_embeds = cached_it->second.negative_text_embeds;
+        valid_output_tokens = cached_it->second.valid_output_tokens;
+        negative_valid_output_tokens = cached_it->second.negative_valid_output_tokens;
+        if (timings) timings->text_encoder_ms = 0.0;
+        log_message(LogLevel::Info, "t2i", "encode_condition cache=hit tokens=%d", valid_output_tokens);
+    }
+    else
+    {
+        if (!tokenizer_)
+        {
+            auto tok = std::make_unique<QwenBpeTokenizer>(QwenBpeTokenizer::LoadFromFiles(paths_.processor_vocab, paths_.processor_merges, SpecialTokensConfig(), false, false, true));
+            if (tok->vocab_size() == 0) return false;
+            const char* specials[] = {
+                "<|endoftext|>", "<|im_start|>", "<|im_end|>",
+                "<|vision_start|>", "<|vision_end|>", "<|image_pad|>",
+                "<|video_pad|>", "<|vision_pad|>",
+            };
+            for (const char* token : specials)
+                tok->AddAdditionalSpecialToken(token, true);
+            tokenizer_ = std::move(tok);
+        }
+        auto format_prompt = [](const std::string& value) {
+            return std::string("<|im_start|>system\nComprehend and analyze the provided prompt.<|im_end|>\n<|im_start|>user\n") + value + "<|im_end|>\n<|im_start|>assistant\n";
+        };
+        const std::vector<int> positive_ids = tokenizer_->encode(format_prompt(request.prompt));
+        const std::vector<int> negative_ids = do_true_cfg ? tokenizer_->encode(format_prompt(request.negative_prompt)) : std::vector<int>();
+        if (positive_ids.size() <= (size_t)drop_system_tokens_ || positive_ids.size() > INT_MAX
+            || (do_true_cfg && (negative_ids.size() <= (size_t)drop_system_tokens_ || negative_ids.size() > INT_MAX)))
+            return false;
+
+        if (request.cancel_flag && request.cancel_flag->load(std::memory_order_acquire))
+            return false;
+
+        // Dedicated encoder node keeps text_encoder resident in VRAM/unified memory.
+        RuntimeConfig enc_cfg = config_;
+        enc_cfg.use_weights_in_host_memory = false;
+        if (!models().load_text_encoder(paths_, enc_cfg, false))
+            return false;
+
+        auto encode_prompt = [&](const std::vector<int>& actual_ids, ncnn::Mat& embeds, int& valid_tokens) -> bool {
+            if (actual_ids.empty())
+                return false;
+            if (!text_config_.dynamic_sequence && actual_ids.size() > (size_t)text_config_.max_input_tokens)
+                return false;
+            ncnn::Mat encoder_ids(text_config_.dynamic_sequence ? (int)actual_ids.size() : text_config_.max_input_tokens, 1);
+            if (encoder_ids.empty())
+                return false;
+            int* ids = encoder_ids;
+            std::copy(actual_ids.begin(), actual_ids.end(), ids);
+            std::fill(ids + actual_ids.size(), ids + encoder_ids.w, pad_token_id_);
+            QwenTextEncoder text_encoder(models(), enc_cfg);
+            return text_encoder.encode(encoder_ids, (int)actual_ids.size(), text_config_, embeds, valid_tokens);
+        };
+
+        const Clock::time_point enc_begin = Clock::now();
+        bool ok = encode_prompt(positive_ids, text_embeds, valid_output_tokens);
+        if (ok && do_true_cfg)
+            ok = encode_prompt(negative_ids, negative_text_embeds, negative_valid_output_tokens);
+        if (!config_.keep_resident)
+            models().unload_text_encoder();
+        if (!ok)
+            return false;
+
+        const double enc_ms = ms_since(enc_begin);
+        if (timings) timings->text_encoder_ms = enc_ms;
+        log_message(LogLevel::Info, "t2i", "encode_condition cache=miss tokens=%d ms=%.1f", valid_output_tokens, enc_ms);
+
+        if (config_.keep_resident)
+        {
+            constexpr size_t kMaxTextCache = 16;
+            auto existing_pos = std::find(text_cache_order_.begin(), text_cache_order_.end(), cache_key);
+            if (existing_pos != text_cache_order_.end())
+                text_cache_order_.erase(existing_pos);
+            while (text_cache_.size() >= kMaxTextCache && !text_cache_order_.empty())
+            {
+                text_cache_.erase(text_cache_order_.front());
+                text_cache_order_.pop_front();
+            }
+            CachedTextCondition entry;
+            entry.text_embeds = text_embeds;
+            entry.negative_text_embeds = negative_text_embeds;
+            entry.valid_output_tokens = valid_output_tokens;
+            entry.negative_valid_output_tokens = negative_valid_output_tokens;
+            text_cache_[cache_key] = std::move(entry);
+            text_cache_order_.push_back(cache_key);
+        }
+    }
+
+    std::vector<uint8_t> meta(sizeof(int32_t) * 3);
+    const int32_t hdr_vals[3] = {
+        valid_output_tokens,
+        negative_valid_output_tokens,
+        do_true_cfg ? 1 : 0,
+    };
+    std::memcpy(meta.data(), hdr_vals, sizeof(hdr_vals));
+    if (!serialize_cache_blob(DiskCacheKind::TextCondition, meta, {text_embeds, negative_text_embeds}, out_blob))
+        return false;
+
+    if (timings) timings->total_ms = ms_since(begin);
+    return true;
+}
+
+bool QwenImagePipeline::inject_condition(const std::string& cache_key, const uint8_t* blob, size_t blob_size)
+{
+    if (cache_key.empty() || !blob || blob_size == 0)
+        return false;
+    std::vector<uint8_t> meta;
+    std::vector<ncnn::Mat> mats;
+    if (!deserialize_cache_blob(blob, blob_size, DiskCacheKind::TextCondition, meta, mats))
+        return false;
+    if (mats.size() != 2 || mats[0].empty() || meta.size() != sizeof(int32_t) * 3)
+        return false;
+
+    int32_t hdr_vals[3] = {0, 0, 0};
+    std::memcpy(hdr_vals, meta.data(), sizeof(hdr_vals));
+    if (hdr_vals[0] <= 0 || hdr_vals[1] < 0)
+        return false;
+    if (hdr_vals[2] != 0 && mats[1].empty())
+        return false;
+
+    constexpr size_t kMaxTextCache = 16;
+    auto existing_pos = std::find(text_cache_order_.begin(), text_cache_order_.end(), cache_key);
+    if (existing_pos != text_cache_order_.end())
+        text_cache_order_.erase(existing_pos);
+    while (text_cache_.size() >= kMaxTextCache && !text_cache_order_.empty())
+    {
+        text_cache_.erase(text_cache_order_.front());
+        text_cache_order_.pop_front();
+    }
+    CachedTextCondition entry;
+    entry.text_embeds = std::move(mats[0]);
+    entry.negative_text_embeds = std::move(mats[1]);
+    entry.valid_output_tokens = hdr_vals[0];
+    entry.negative_valid_output_tokens = hdr_vals[1];
+    text_cache_[cache_key] = std::move(entry);
+    text_cache_order_.push_back(cache_key);
     return true;
 }
 }

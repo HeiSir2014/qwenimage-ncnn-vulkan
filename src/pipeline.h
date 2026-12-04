@@ -36,6 +36,7 @@ struct GenerateRequest
     float control_scale = 1.f;
     int batch = 1;
     uint64_t seed = 0;
+    std::string cache_key;
     const std::atomic<bool>* cancel_flag = nullptr;
 };
 struct GenerateTimings
@@ -50,6 +51,9 @@ class QwenImagePipeline
 public:
     bool load(const std::string& model_dir, RuntimeConfig config, std::string* error = nullptr);
     bool generate(const GenerateRequest& request, GenerateTimings* timings = nullptr);
+    bool encode_condition(const GenerateRequest& request, std::vector<uint8_t>& out_blob, std::string& out_cache_key, GenerateTimings* timings = nullptr);
+    bool inject_condition(const std::string& cache_key, const uint8_t* blob, size_t blob_size);
+    bool has_cached_text(const std::string& key) const { return !key.empty() && text_cache_.find(key) != text_cache_.end(); }
     void set_shared_models(std::shared_ptr<QwenModelSet> shared)
     {
         clear_text_cache();

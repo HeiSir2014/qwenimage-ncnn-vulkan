@@ -322,7 +322,13 @@ QI_API int32_t qi_engine_generate(
     try
     {
 #endif
-    if (!engine || !req || !req->prompt || !*req->prompt)
+    const bool has_precomputed_blob = req && req->precomputed_condition_data && req->precomputed_condition_size > 0
+        && req->precomputed_condition_key && *req->precomputed_condition_key;
+    const bool has_precomputed_key_only = req && (!req->precomputed_condition_data || req->precomputed_condition_size == 0)
+        && req->precomputed_condition_key && *req->precomputed_condition_key;
+    const bool has_precomputed = has_precomputed_blob || has_precomputed_key_only;
+
+    if (!engine || !req || (!has_precomputed && (!req->prompt || !*req->prompt)))
         return fail(-1, "invalid engine or empty prompt");
 
     std::lock_guard<std::mutex> lock(engine->mu);
@@ -339,7 +345,9 @@ QI_API int32_t qi_engine_generate(
     if (seed == 0)
     {
         std::random_device rd;
-        seed = (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
+        // Keep auto-generated seeds within positive 31-bit range so they match mt19937 (uint32)
+        // and round-trip losslessly through JSON / JS Number / SQLite / HTML inputs.
+        seed = static_cast<uint64_t>(rd() & 0x7fffffffU);
         if (seed == 0) seed = 42;
     }
 
@@ -376,7 +384,9 @@ QI_API int32_t qi_engine_generate(
     std::vector<std::vector<uint8_t>> encoded_images;
     encoded_images.reserve(static_cast<size_t>(batch));
 
-    if (has_refs)
+    const bool is_edit_mode = has_precomputed ? (req->precomputed_condition_is_edit != 0) : has_refs;
+
+    if (is_edit_mode)
     {
         if (!engine->edit_ready)
             return fail(-3, "edit pipeline is not available for this model directory");
@@ -393,10 +403,29 @@ QI_API int32_t qi_engine_generate(
         const int area_side = static_cast<int>(std::lround(std::sqrt(static_cast<double>(width) * static_cast<double>(height))));
         const int condition_resolution = std::min(1024, std::max(32, area_side));
 
-        const std::string cache_key = (engine->keep_resident && !has_controlnet)
-            ? build_edit_cache_key(req, condition_resolution, do_true_cfg)
-            : std::string();
-        const bool cache_hit = !cache_key.empty() && engine->edit_pipeline.prepare_cached_condition(cache_key);
+        std::string cache_key;
+        bool cache_hit = false;
+        if (has_precomputed_blob)
+        {
+            cache_key = req->precomputed_condition_key;
+            if (!engine->edit_pipeline.inject_condition(cache_key, req->precomputed_condition_data, req->precomputed_condition_size))
+                return fail(-4, "failed to inject precomputed edit condition blob");
+            cache_hit = true;
+        }
+        else if (has_precomputed_key_only)
+        {
+            cache_key = req->precomputed_condition_key;
+            cache_hit = engine->edit_pipeline.prepare_cached_condition(cache_key);
+            if (!cache_hit)
+                return fail(-4, "precomputed edit condition key not found in local cache");
+        }
+        else
+        {
+            cache_key = (engine->keep_resident && !has_controlnet)
+                ? build_edit_cache_key(req, condition_resolution, do_true_cfg)
+                : std::string();
+            cache_hit = !cache_key.empty() && engine->edit_pipeline.prepare_cached_condition(cache_key);
+        }
 
         if (cache_hit)
         {
@@ -501,13 +530,25 @@ QI_API int32_t qi_engine_generate(
         // Release edit prefix KV cache before T2I so VRAM stays free for text_encoder/transformer.
         engine->edit_pipeline.clear_prefill_cache();
         GenerateRequest greq;
-        greq.prompt = req->prompt;
+        greq.prompt = req->prompt ? req->prompt : "";
         if (req->negative_prompt && *req->negative_prompt)
         {
             greq.negative_prompt = req->negative_prompt;
             greq.has_negative_prompt = true;
         }
         greq.guidance_scale = req->guidance_scale > 0.f ? req->guidance_scale : 1.f;
+        if (has_precomputed_blob)
+        {
+            greq.cache_key = req->precomputed_condition_key;
+            if (!engine->t2i_pipeline.inject_condition(greq.cache_key, req->precomputed_condition_data, req->precomputed_condition_size))
+                return fail(-4, "failed to inject precomputed text condition blob");
+        }
+        else if (has_precomputed_key_only)
+        {
+            greq.cache_key = req->precomputed_condition_key;
+            if (!engine->t2i_pipeline.has_cached_text(greq.cache_key))
+                return fail(-4, "precomputed text condition key not found in local cache");
+        }
         greq.output.clear();
         greq.output_format = ext;
         greq.output_encoded = &encoded_images;
@@ -615,6 +656,246 @@ QI_API void qi_result_free(qi_generate_result_t* result)
         result->images = nullptr;
     }
     result->image_count = 0;
+}
+
+QI_API int32_t qi_engine_encode_condition(
+    qi_engine_t* engine,
+    const qi_generate_request_t* req,
+    qi_encode_result_t* out_result
+)
+{
+    if (!out_result)
+        return -1;
+    std::memset(out_result, 0, sizeof(*out_result));
+
+    auto fail = [&](int32_t code, const std::string& msg) -> int32_t {
+        out_result->status_code = code;
+        out_result->error_message = dup_cstr(msg);
+        return code;
+    };
+
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+    try
+    {
+#endif
+    if (!engine || !req || !req->prompt || !*req->prompt)
+        return fail(-1, "invalid engine or empty prompt");
+
+    std::lock_guard<std::mutex> lock(engine->mu);
+    engine->cancel_requested.store(false, std::memory_order_release);
+
+    TempDirGuard job_guard;
+    const int width = req->width > 0 ? req->width : 1024;
+    const int height = req->height > 0 ? req->height : 1024;
+
+    bool has_refs = false;
+    if (req->ref_images && req->ref_image_count > 0)
+    {
+        for (int i = 0; i < req->ref_image_count; i++)
+        {
+            if (req->ref_images[i] && *req->ref_images[i])
+            {
+                has_refs = true;
+                break;
+            }
+        }
+    }
+    if (!has_refs && req->ref_image_buffers && req->ref_image_buffer_count > 0)
+    {
+        for (int i = 0; i < req->ref_image_buffer_count; i++)
+        {
+            if (req->ref_image_buffers[i].data && req->ref_image_buffers[i].size > 0)
+            {
+                has_refs = true;
+                break;
+            }
+        }
+    }
+
+    std::vector<uint8_t> blob;
+    std::string cond_key;
+
+    if (has_refs)
+    {
+        if (!engine->edit_ready)
+            return fail(-3, "edit pipeline is not available for this model directory");
+
+        EditRequest ereq;
+        std::string prep_err;
+        const bool has_neg = req->negative_prompt && *req->negative_prompt;
+        const float guidance_scale = req->guidance_scale > 0.f ? req->guidance_scale : 1.f;
+        const bool do_true_cfg = guidance_scale > 1.f && has_neg;
+        const int area_side = static_cast<int>(std::lround(std::sqrt(static_cast<double>(width) * static_cast<double>(height))));
+        const int condition_resolution = std::min(1024, std::max(32, area_side));
+
+        cond_key = (req->precomputed_condition_key && *req->precomputed_condition_key)
+            ? std::string(req->precomputed_condition_key)
+            : build_edit_cache_key(req, condition_resolution, do_true_cfg);
+        const bool cache_hit = !cond_key.empty() && engine->edit_pipeline.prepare_cached_condition(cond_key);
+
+        if (cache_hit)
+        {
+            ereq.width = width;
+            ereq.height = height;
+            ereq.steps = req->steps > 0 ? req->steps : 4;
+            ereq.negative_prompt = has_neg ? req->negative_prompt : "";
+            ereq.has_negative_prompt = has_neg;
+            ereq.cache_key = cond_key;
+            ereq.use_cached_condition = true;
+        }
+        else
+        {
+            std::vector<std::string> ref_paths;
+            if (req->ref_images && req->ref_image_count > 0)
+            {
+                for (int i = 0; i < req->ref_image_count; i++)
+                {
+                    if (req->ref_images[i] && *req->ref_images[i])
+                        ref_paths.emplace_back(req->ref_images[i]);
+                }
+            }
+            if (req->ref_image_buffers && req->ref_image_buffer_count > 0)
+            {
+                for (int i = 0; i < req->ref_image_buffer_count; i++)
+                {
+                    const auto& bv = req->ref_image_buffers[i];
+                    if (!bv.data || bv.size == 0)
+                        continue;
+                    if (job_guard.dir.empty())
+                        job_guard.dir = make_job_dir();
+                    const std::string ref_ext = sniff_ext(bv.data, bv.size);
+                    const std::string p = (job_guard.dir / ("ref_" + std::to_string(i) + "." + ref_ext)).string();
+                    std::ofstream ofs(p, std::ios::binary);
+                    if (!ofs || !ofs.write(reinterpret_cast<const char*>(bv.data), static_cast<std::streamsize>(bv.size)))
+                        return fail(-2, "failed to write in-memory reference image");
+                    ref_paths.push_back(p);
+                }
+            }
+            const auto prep_begin = std::chrono::steady_clock::now();
+            if (!prepare_native_edit_request(
+                    engine->model_dir,
+                    ref_paths,
+                    req->prompt,
+                    has_neg ? req->negative_prompt : "",
+                    do_true_cfg,
+                    condition_resolution,
+                    width,
+                    height,
+                    req->steps > 0 ? req->steps : 4,
+                    req->seed ? static_cast<unsigned long long>(req->seed) : 42ULL,
+                    "",
+                    ereq,
+                    &prep_err))
+            {
+                return fail(-4, prep_err.empty() ? "failed to prepare edit request" : prep_err);
+            }
+            const double prep_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - prep_begin).count();
+            log_message(LogLevel::Info, "edit", "prepare_native_edit (encode_only) refs=%zu cond_res=%d ms=%.1f", ref_paths.size(), condition_resolution, prep_ms);
+            ereq.cache_key = cond_key;
+        }
+        ereq.guidance_scale = guidance_scale;
+        ereq.encode_only = true;
+        ereq.output_condition_blob = &blob;
+        ereq.cancel_flag = &engine->cancel_requested;
+
+        EditTimings et;
+        if (!engine->edit_pipeline.generate(ereq, &et))
+        {
+            if (engine->cancel_requested.load(std::memory_order_acquire))
+                return fail(-10, "cancelled");
+            return fail(-5, "edit condition encoding failed");
+        }
+        out_result->is_edit = 1;
+        out_result->timings.vision_ms = et.vision_ms;
+        out_result->timings.text_encoder_ms = et.text_encoder_ms;
+        out_result->timings.vae_encoder_ms = et.vae_encoder_ms;
+        out_result->timings.total_ms = et.total_ms;
+    }
+    else
+    {
+        GenerateRequest greq;
+        greq.prompt = req->prompt;
+        if (req->negative_prompt && *req->negative_prompt)
+        {
+            greq.negative_prompt = req->negative_prompt;
+            greq.has_negative_prompt = true;
+        }
+        greq.guidance_scale = req->guidance_scale > 0.f ? req->guidance_scale : 1.f;
+        if (req->precomputed_condition_key && *req->precomputed_condition_key)
+            greq.cache_key = req->precomputed_condition_key;
+        greq.cancel_flag = &engine->cancel_requested;
+
+        GenerateTimings gt;
+        if (!engine->t2i_pipeline.encode_condition(greq, blob, cond_key, &gt))
+        {
+            if (engine->cancel_requested.load(std::memory_order_acquire))
+                return fail(-10, "cancelled");
+            return fail(-5, "text condition encoding failed");
+        }
+        out_result->is_edit = 0;
+        out_result->timings.text_encoder_ms = gt.text_encoder_ms;
+        out_result->timings.total_ms = gt.total_ms;
+    }
+
+    if (blob.empty())
+        return fail(-6, "encoded condition blob is empty");
+
+    uint8_t* buf = static_cast<uint8_t*>(std::malloc(blob.size()));
+    if (!buf)
+        return fail(-6, "out of memory allocating condition blob");
+    std::memcpy(buf, blob.data(), blob.size());
+    out_result->condition_data = buf;
+    out_result->condition_size = blob.size();
+    out_result->condition_key = dup_cstr(cond_key);
+    out_result->status_code = 0;
+    return 0;
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+    }
+    catch (const std::exception& e)
+    {
+        return fail(-99, std::string("unhandled C++ exception: ") + e.what());
+    }
+    catch (...)
+    {
+        return fail(-99, "unhandled unknown C++ exception");
+    }
+#endif
+}
+
+QI_API void qi_encode_result_free(qi_encode_result_t* result)
+{
+    if (!result)
+        return;
+    if (result->error_message)
+    {
+        std::free(result->error_message);
+        result->error_message = nullptr;
+    }
+    if (result->condition_data)
+    {
+        std::free(result->condition_data);
+        result->condition_data = nullptr;
+    }
+    if (result->condition_key)
+    {
+        std::free(result->condition_key);
+        result->condition_key = nullptr;
+    }
+    result->condition_size = 0;
+}
+
+QI_API int32_t qi_engine_has_condition(
+    qi_engine_t* engine,
+    const char* condition_key,
+    int32_t is_edit
+)
+{
+    if (!engine || !condition_key || !*condition_key)
+        return 0;
+    std::lock_guard<std::mutex> lock(engine->mu);
+    if (is_edit != 0)
+        return engine->edit_pipeline.has_cached_condition(condition_key) ? 1 : 0;
+    return engine->t2i_pipeline.has_cached_text(condition_key) ? 1 : 0;
 }
 
 /* ── BiRefNet_dynamic Cutout Engine C ABI ────────────────────────────────── */

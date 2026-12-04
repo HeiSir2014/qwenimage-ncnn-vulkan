@@ -82,6 +82,9 @@ struct EditRequest
     // Optional conditioning cache key for resident multi-image / repeated-prompt reuse.
     std::string cache_key;
     bool use_cached_condition = false;
+    // When true, run only Vision + Text + VAE Encoder and emit serialized QIC1 EditCondition blob.
+    bool encode_only = false;
+    std::vector<uint8_t>* output_condition_blob = nullptr;
     const std::atomic<bool>* cancel_flag = nullptr;
 };
 
@@ -116,6 +119,11 @@ public:
     // Verifies and promotes an L2 disk-cached condition into memory before skipping
     // input preparation. Returns false (and auto-deletes corrupt entries) on failure.
     bool prepare_cached_condition(const std::string& key);
+    bool inject_condition(const std::string& key, const uint8_t* blob, size_t blob_size);
+    bool has_mem_cached_condition(const std::string& key) const
+    {
+        return !key.empty() && condition_cache_.find(key) != condition_cache_.end();
+    }
     void clear_condition_cache()
     {
         condition_cache_.clear();

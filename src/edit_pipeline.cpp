@@ -132,6 +132,37 @@ bool make_multimodal_feature_rows(const VisionFeatures& vision, const ncnn::Mat&
         }
     return row == vision.tokens;
 }
+
+void pack_edit_condition_meta(
+    int prefix_tokens,
+    int negative_prefix_tokens,
+    int text_tokens,
+    int negative_text_tokens,
+    const std::vector<unsigned char>& text_slots,
+    const std::vector<unsigned char>& negative_text_slots,
+    const std::vector<TransformerImageShape>& image_shapes,
+    std::vector<uint8_t>& meta)
+{
+    meta.clear();
+    auto push_i32 = [&](int32_t v) {
+        const auto* p = reinterpret_cast<const uint8_t*>(&v);
+        meta.insert(meta.end(), p, p + sizeof(int32_t));
+    };
+    push_i32(prefix_tokens);
+    push_i32(negative_prefix_tokens);
+    push_i32(text_tokens);
+    push_i32(negative_text_tokens);
+    push_i32(static_cast<int32_t>(text_slots.size()));
+    push_i32(static_cast<int32_t>(negative_text_slots.size()));
+    push_i32(static_cast<int32_t>(image_shapes.size()));
+    meta.insert(meta.end(), text_slots.begin(), text_slots.end());
+    meta.insert(meta.end(), negative_text_slots.begin(), negative_text_slots.end());
+    for (const auto& s : image_shapes)
+    {
+        push_i32(s.height);
+        push_i32(s.width);
+    }
+}
 }
 
 bool QwenImageEditPipeline::load(const std::string& model_dir, RuntimeConfig config, std::string* error)
@@ -248,15 +279,94 @@ bool QwenImageEditPipeline::prepare_cached_condition(const std::string& key)
     return true;
 }
 
+bool QwenImageEditPipeline::inject_condition(const std::string& key, const uint8_t* blob, size_t blob_size)
+{
+    if (key.empty() || !blob || blob_size == 0)
+        return false;
+
+    std::vector<uint8_t> meta;
+    std::vector<ncnn::Mat> mats;
+    if (!deserialize_cache_blob(blob, blob_size, DiskCacheKind::EditCondition, meta, mats))
+        return false;
+    if (mats.size() != 3 || mats[0].empty() || mats[2].empty() || meta.size() < sizeof(int32_t) * 7)
+        return false;
+
+    size_t off = 0;
+    auto read_i32 = [&](int32_t& v) -> bool {
+        if (off + sizeof(int32_t) > meta.size()) return false;
+        std::memcpy(&v, meta.data() + off, sizeof(int32_t));
+        off += sizeof(int32_t);
+        return true;
+    };
+    int32_t p_tok = 0, np_tok = 0, t_tok = 0, nt_tok = 0, ts_len = 0, nts_len = 0, shp_len = 0;
+    bool ok = read_i32(p_tok) && read_i32(np_tok) && read_i32(t_tok) && read_i32(nt_tok)
+        && read_i32(ts_len) && read_i32(nts_len) && read_i32(shp_len);
+    if (!ok || p_tok <= 0 || t_tok <= 0 || np_tok < 0 || nt_tok < 0
+        || ts_len < 0 || nts_len < 0 || shp_len <= 0 || shp_len > 10)
+    {
+        return false;
+    }
+    const size_t need = off + static_cast<size_t>(ts_len) + static_cast<size_t>(nts_len)
+        + static_cast<size_t>(shp_len) * sizeof(int32_t) * 2;
+    if (need != meta.size())
+        return false;
+
+    CachedEditCondition loaded;
+    loaded.prefix_tokens = p_tok;
+    loaded.negative_prefix_tokens = np_tok;
+    loaded.text_tokens = t_tok;
+    loaded.negative_text_tokens = nt_tok;
+    loaded.text = std::move(mats[0]);
+    loaded.negative_text = std::move(mats[1]);
+    loaded.condition_latents = std::move(mats[2]);
+    loaded.text_slots.assign(meta.begin() + off, meta.begin() + off + ts_len);
+    off += static_cast<size_t>(ts_len);
+    loaded.negative_text_slots.assign(meta.begin() + off, meta.begin() + off + nts_len);
+    off += static_cast<size_t>(nts_len);
+    loaded.image_shapes.resize(static_cast<size_t>(shp_len));
+    for (int32_t si = 0; si < shp_len; si++)
+    {
+        int32_t sh = 0, sw = 0;
+        read_i32(sh);
+        read_i32(sw);
+        if (sh <= 0 || sw <= 0)
+            return false;
+        loaded.image_shapes[si] = {sh, sw};
+    }
+
+    constexpr size_t kMaxEditConditionCache = 8;
+    auto existing_pos = std::find(condition_cache_order_.begin(), condition_cache_order_.end(), key);
+    if (existing_pos != condition_cache_order_.end())
+        condition_cache_order_.erase(existing_pos);
+    while (condition_cache_.size() >= kMaxEditConditionCache && !condition_cache_order_.empty())
+    {
+        condition_cache_.erase(condition_cache_order_.front());
+        condition_cache_order_.pop_front();
+    }
+    condition_cache_[key] = std::move(loaded);
+    condition_cache_order_.push_back(key);
+    if (last_l2_disk_hit_key_ == key)
+        last_l2_disk_hit_key_.clear();
+    return true;
+}
+
 bool QwenImageEditPipeline::generate(const EditRequest& request, EditTimings* timings)
 {
-    if (!loaded_ || (request.output.empty() && !request.output_encoded) || request.steps <= 0
-        || request.batch <= 0 || request.width <= 0 || request.height <= 0
-        || request.width % 32 || request.height % 32
-        || request.drop_system_tokens < 0)
+    if (!loaded_ || request.drop_system_tokens < 0)
         return false;
+    if (request.encode_only)
+    {
+        if (!request.output_condition_blob)
+            return false;
+    }
+    else if ((request.output.empty() && !request.output_encoded) || request.steps <= 0
+        || request.batch <= 0 || request.width <= 0 || request.height <= 0
+        || request.width % 32 || request.height % 32)
+    {
+        return false;
+    }
     const int steps = turbo_ ? QwenScheduler::turbo_steps : request.steps;
-    if (turbo_ && request.steps_explicit && request.steps != steps)
+    if (!request.encode_only && turbo_ && request.steps_explicit && request.steps != steps)
     {
         fprintf(stderr, "Turbo requires exactly %d steps\n", steps);
         return false;
@@ -309,7 +419,7 @@ bool QwenImageEditPipeline::generate(const EditRequest& request, EditTimings* ti
     std::vector<TransformerImageShape> image_shapes;
     ncnn::Mat control_context;
 
-    const bool can_use_cond_cache = config_.keep_resident && request.use_cached_condition
+    const bool can_use_cond_cache = request.use_cached_condition
         && !request.cache_key.empty() && request.controlnet_path.empty();
     auto cached_cond_it = can_use_cond_cache
         ? condition_cache_.find(request.cache_key)
@@ -361,10 +471,13 @@ bool QwenImageEditPipeline::generate(const EditRequest& request, EditTimings* ti
             timings->text_encoder_ms = 0.0;
             timings->vae_encoder_ms = 0.0;
         }
-        uint64_t transformer_weights = 0;
-        if (!get_transformer_weight_size(paths_, transformer_weights, request.controlnet_path, request.lora_path)
-            || !configure_auto_low_vram(config_, request.width, request.height, prefix_tokens, negative_prefix_tokens, transformer_weights, request.controlnet_path.empty()))
-            return false;
+        if (!request.encode_only)
+        {
+            uint64_t transformer_weights = 0;
+            if (!get_transformer_weight_size(paths_, transformer_weights, request.controlnet_path, request.lora_path)
+                || !configure_auto_low_vram(config_, request.width, request.height, prefix_tokens, negative_prefix_tokens, transformer_weights, request.controlnet_path.empty()))
+                return false;
+        }
     }
     else
     {
@@ -500,9 +613,12 @@ bool QwenImageEditPipeline::generate(const EditRequest& request, EditTimings* ti
             if (negative_image_mask[i] == 0.f)
                 negative_prefix_tokens++;
     }
-    uint64_t transformer_weights = 0;
-    if (!get_transformer_weight_size(paths_, transformer_weights, request.controlnet_path, request.lora_path) || !configure_auto_low_vram(config_, request.width, request.height, prefix_tokens, negative_prefix_tokens, transformer_weights, request.controlnet_path.empty()))
-        return false;
+    if (!request.encode_only)
+    {
+        uint64_t transformer_weights = 0;
+        if (!get_transformer_weight_size(paths_, transformer_weights, request.controlnet_path, request.lora_path) || !configure_auto_low_vram(config_, request.width, request.height, prefix_tokens, negative_prefix_tokens, transformer_weights, request.controlnet_path.empty()))
+            return false;
+    }
 
     VisionFeatures vision_features;
     const Clock::time_point vision_begin = Clock::now();
@@ -589,7 +705,8 @@ bool QwenImageEditPipeline::generate(const EditRequest& request, EditTimings* ti
     // On <=12GB cards (<14 GiB budget) or ControlNet edits (transformer+controlnet ~7.3GB),
     // release resident transformer/vision/vae before loading edit text_encoder into VRAM so
     // multimodal encoding never OOMs or spills to host RAM.
-    if (!request.controlnet_path.empty() || config_.gpu_memory_budget < (14ULL * 1024 * 1024 * 1024))
+    // In encode_only mode (dedicated encoder node), keep vision/text/vae resident and never unload.
+    if (!request.encode_only && (!request.controlnet_path.empty() || config_.gpu_memory_budget < (14ULL * 1024 * 1024 * 1024)))
     {
         models().unload_transformer();
         models().unload_vision_encoder();
@@ -611,8 +728,8 @@ bool QwenImageEditPipeline::generate(const EditRequest& request, EditTimings* ti
             text_ok = text_encoder.encode_edit(negative_ids, negative_text_cos, negative_text_sin, negative_text_attention, negative_image_embeds, negative_image_mask, negative_deepstack, negative_full_text);
     }
     // On 16GB cards, keep text_encoder unloaded during edit transformer so the KV cache stays in GPU VRAM.
-    // Repeated edit requests with the same refs+prompt hit condition_cache_ and skip text_encoder completely.
-    if (!config_.keep_resident || config_.gpu_memory_budget < (18ULL * 1024 * 1024 * 1024))
+    // In encode_only mode on a dedicated encoder node, keep text_encoder resident in memory.
+    if (!config_.keep_resident || (!request.encode_only && config_.gpu_memory_budget < (18ULL * 1024 * 1024 * 1024)))
         models().unload_text_encoder();
     if (!text_ok)
     {
@@ -770,24 +887,9 @@ bool QwenImageEditPipeline::generate(const EditRequest& request, EditTimings* ti
         if (disk_cache_.enabled())
         {
             std::vector<uint8_t> meta;
-            auto push_i32 = [&](int32_t v) {
-                const auto* p = reinterpret_cast<const uint8_t*>(&v);
-                meta.insert(meta.end(), p, p + sizeof(int32_t));
-            };
-            push_i32(prefix_tokens);
-            push_i32(negative_prefix_tokens);
-            push_i32(text_tokens);
-            push_i32(negative_text_tokens);
-            push_i32(static_cast<int32_t>(text_slots.size()));
-            push_i32(static_cast<int32_t>(negative_text_slots.size()));
-            push_i32(static_cast<int32_t>(image_shapes.size()));
-            meta.insert(meta.end(), text_slots.begin(), text_slots.end());
-            meta.insert(meta.end(), negative_text_slots.begin(), negative_text_slots.end());
-            for (const auto& s : image_shapes)
-            {
-                push_i32(s.height);
-                push_i32(s.width);
-            }
+            pack_edit_condition_meta(
+                prefix_tokens, negative_prefix_tokens, text_tokens, negative_text_tokens,
+                text_slots, negative_text_slots, image_shapes, meta);
             disk_cache_.save_entry(
                 DiskCacheKind::EditCondition,
                 make_l2_disk_key(request.cache_key),
@@ -795,6 +897,35 @@ bool QwenImageEditPipeline::generate(const EditRequest& request, EditTimings* ti
                 {text, negative_text, condition_latents});
         }
     }
+    }
+
+    if (request.encode_only)
+    {
+        std::vector<uint8_t> meta;
+        pack_edit_condition_meta(
+            prefix_tokens, negative_prefix_tokens, text_tokens, negative_text_tokens,
+            text_slots, negative_text_slots, image_shapes, meta);
+        if (!serialize_cache_blob(
+                DiskCacheKind::EditCondition,
+                meta,
+                {text, negative_text, condition_latents},
+                *request.output_condition_blob))
+        {
+            return false;
+        }
+        const double total_ms = elapsed_ms(pipeline_begin);
+        if (timings) timings->total_ms = total_ms;
+        log_message(
+            LogLevel::Info,
+            "edit",
+            "encode_condition cond_cache=%s vision_cache=%s vae_cache=%d/%d bytes=%zu total_ms=%.1f",
+            cond_cache_label,
+            condition_cache_hit ? "skip" : (vision_disk_hit ? "disk_hit" : "miss"),
+            vae_disk_hits,
+            vae_total_refs,
+            request.output_condition_blob->size(),
+            total_ms);
+        return true;
     }
 
     const int target_h = request.height / 16;
