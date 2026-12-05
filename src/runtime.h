@@ -61,7 +61,7 @@ struct RuntimeConfig
     bool use_weights_in_host_memory = false;
     bool use_kvcache_in_host_memory = false;
     // Number of leading transformer blocks whose prefix KV cache stays in GPU VRAM when
-    // use_kvcache_in_host_memory is true (<= 0 = all host, 1..31 = hybrid; ignored when false).
+    // use_kvcache_in_host_memory is true (<= 0 = all host, 1..(kv_layers-1) = hybrid; ignored when false).
     int kvcache_gpu_layers = -1;
     bool use_local_pool_allocator = true;
     bool use_winograd_convolution = true;

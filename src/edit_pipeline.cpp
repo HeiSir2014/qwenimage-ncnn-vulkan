@@ -1089,12 +1089,14 @@ bool QwenImageEditPipeline::generate(const EditRequest& request, EditTimings* ti
 
         // Adaptively retain prefix KV cache across repeated requests based on live GPU + host memory budget:
         // keep transformer weights + GPU KV layers + 3.0 GiB headroom (VAE decoder + tiled workspace),
-        // and cap retained host KV layers on <=32 GiB RAM hosts so OS page cache stays warm for text_encoder.
+        // and cap retained host KV layers on <=32 GiB RAM hosts to 4 GiB (allows 3-ref hybrid multi-draw
+        // cache hits while still blocking 15GB+ monster host caches from thrashing OS page cache).
+        const uint64_t total_kv_layers = request.controlnet_path.empty() ? 32ULL : 48ULL;
         const uint64_t kv_per_layer = (uint64_t)(prefix_tokens + negative_prefix_tokens) * (4096ULL * 4ULL);
         const uint64_t gpu_kv_layers = config_.use_kvcache_in_host_memory
-            ? static_cast<uint64_t>(std::max(0, std::min(32, config_.kvcache_gpu_layers)))
-            : 32ULL;
-        const uint64_t host_kv_layers = 32ULL - gpu_kv_layers;
+            ? static_cast<uint64_t>(std::max(0, std::min<int>((int)total_kv_layers, config_.kvcache_gpu_layers)))
+            : total_kv_layers;
+        const uint64_t host_kv_layers = total_kv_layers - gpu_kv_layers;
         const uint64_t est_gpu_kv_bytes = kv_per_layer * gpu_kv_layers;
         const uint64_t est_host_kv_bytes = kv_per_layer * host_kv_layers;
         const uint64_t vae_headroom = 3072ULL * 1024 * 1024;
@@ -1109,7 +1111,7 @@ bool QwenImageEditPipeline::generate(const EditRequest& request, EditTimings* ti
         const uint64_t total_ram = get_system_memory_bytes();
         const bool tight_host_ram = total_ram > 0 && total_ram <= (32ULL * 1024 * 1024 * 1024);
         const uint64_t max_host_cached_bytes = tight_host_ram
-            ? (2048ULL * 1024 * 1024)
+            ? (4096ULL * 1024 * 1024)
             : (8192ULL * 1024 * 1024);
         if (transformer_ok && !prefill_cache_hit && !prefill_key.empty()
             && est_gpu_kv_bytes <= max_gpu_cached_bytes
