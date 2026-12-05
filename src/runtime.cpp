@@ -16,6 +16,17 @@
 #include <limits>
 #include <mutex>
 
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#elif defined(__APPLE__)
+#include <sys/sysctl.h>
+#elif defined(__linux__)
+#include <unistd.h>
+#endif
+
 namespace qwenimage {
 
 namespace {
@@ -65,6 +76,7 @@ bool initialize_memory_budget(RuntimeConfig& config)
 {
     config.use_weights_in_host_memory = config.low_vram > 0;
     config.use_kvcache_in_host_memory = false;
+    config.kvcache_gpu_layers = -1;
     config.gpu_memory_budget = UINT64_MAX;
 #if NCNN_VULKAN
     if (config.use_vulkan_compute)
@@ -78,6 +90,31 @@ bool initialize_memory_budget(RuntimeConfig& config)
     }
 #endif
     return true;
+}
+
+uint64_t get_system_memory_bytes()
+{
+#if defined(_WIN32)
+    MEMORYSTATUSEX st;
+    st.dwLength = sizeof(st);
+    if (GlobalMemoryStatusEx(&st))
+        return static_cast<uint64_t>(st.ullTotalPhys);
+    return 0;
+#elif defined(__APPLE__)
+    uint64_t mem = 0;
+    size_t len = sizeof(mem);
+    if (sysctlbyname("hw.memsize", &mem, &len, nullptr, 0) == 0)
+        return mem;
+    return 0;
+#elif defined(__linux__)
+    const long pages = sysconf(_SC_PHYS_PAGES);
+    const long page_size = sysconf(_SC_PAGE_SIZE);
+    if (pages > 0 && page_size > 0)
+        return static_cast<uint64_t>(pages) * static_cast<uint64_t>(page_size);
+    return 0;
+#else
+    return 0;
+#endif
 }
 
 #if NCNN_VULKAN
@@ -102,10 +139,11 @@ bool has_separate_host_heap(const ncnn::VulkanDevice* vkdev)
 #endif
 
 namespace {
-bool select_transformer_memory(RuntimeConfig& config, uint64_t budget, bool separate_host_heap, uint64_t weights, uint64_t prefix_cache, uint64_t upload_cache, uint64_t workspace, uint64_t& selected)
+bool select_transformer_memory(RuntimeConfig& config, uint64_t budget, bool separate_host_heap, uint64_t weights, uint64_t prefix_cache, uint64_t upload_cache, uint64_t workspace, int kv_layers, uint64_t& selected)
 {
     config.use_weights_in_host_memory = config.low_vram > 0;
     config.use_kvcache_in_host_memory = false;
+    config.kvcache_gpu_layers = -1;
     auto required = [&](bool host_weights, bool host_cache) {
         // host allocations on a shared heap still consume the same memory budget
         const uint64_t device_weights = host_weights && separate_host_heap ? 0 : weights;
@@ -119,8 +157,8 @@ bool select_transformer_memory(RuntimeConfig& config, uint64_t budget, bool sepa
     const bool host_weights_fit = config.low_vram != 0 && required(true, false) <= budget;
     const bool host_cache_fit = required(config.use_weights_in_host_memory, true) <= budget;
     // Prefer keeping transformer weights resident in VRAM and spilling only the
-    // prefix KV cache to host memory when tight.  Evicting transformer weights
-    // forces a full model reload on resident engines and makes every GEMM PCIe-bound.
+    // overflow prefix KV cache layers to host memory when tight.  Evicting transformer
+    // weights forces a full model reload on resident engines and makes every GEMM PCIe-bound.
     if (host_cache_fit)
     {
         config.use_kvcache_in_host_memory = true;
@@ -136,14 +174,40 @@ bool select_transformer_memory(RuntimeConfig& config, uint64_t budget, bool sepa
         config.use_kvcache_in_host_memory = true;
     }
     selected = required(config.use_weights_in_host_memory, config.use_kvcache_in_host_memory);
+    if (config.use_kvcache_in_host_memory)
+    {
+        config.kvcache_gpu_layers = 0;
+        // Hybrid GPU+Host prefix KV cache: keep as many leading blocks as fit in remaining
+        // VRAM and spill only the tail blocks to host RAM. Reserve 1280 MiB when resident
+        // sibling modules (vision_encoder ~1.1 GB + vae_encoder ~0.15 GB) remain loaded.
+        const uint64_t hybrid_margin = config.keep_resident
+            ? (1280ULL * 1024 * 1024)
+            : (512ULL * 1024 * 1024);
+        const int blocks = std::max(1, kv_layers);
+        if (separate_host_heap && prefix_cache > 0 && budget > selected + hybrid_margin)
+        {
+            const uint64_t per_layer = (prefix_cache + blocks - 1) / blocks;
+            if (per_layer > 0)
+            {
+                const uint64_t avail = budget - selected - hybrid_margin;
+                const int gpu_layers = static_cast<int>(std::min<uint64_t>(blocks - 1, avail / per_layer));
+                if (gpu_layers > 0)
+                {
+                    config.kvcache_gpu_layers = gpu_layers;
+                    selected += static_cast<uint64_t>(gpu_layers) * per_layer;
+                }
+            }
+        }
+    }
     return selected <= budget;
 }
 }
 
-bool configure_auto_low_vram(RuntimeConfig& config, int width, int height, int prefix_tokens, int negative_prefix_tokens, uint64_t transformer_weights, bool use_prefix_cache)
+bool configure_auto_low_vram(RuntimeConfig& config, int width, int height, int prefix_tokens, int negative_prefix_tokens, uint64_t transformer_weights, bool use_prefix_cache, int kv_layers)
 {
     config.use_weights_in_host_memory = config.low_vram > 0;
     config.use_kvcache_in_host_memory = false;
+    config.kvcache_gpu_layers = -1;
     if (width <= 0 || height <= 0 || width % 16 || height % 16 || prefix_tokens <= 0 || negative_prefix_tokens < 0)
         return false;
     const uint64_t target = (uint64_t)(width / 16) * (height / 16);
@@ -175,7 +239,8 @@ bool configure_auto_low_vram(RuntimeConfig& config, int width, int height, int p
     const uint64_t branches = negative_prefix_tokens > 0 ? 2 : 1;
     const uint64_t hidden_row = 4096 * 2;
     const uint64_t cache_row = hidden_row * 2;
-    const uint64_t prefix_cache = use_prefix_cache ? both_prefixes * cache_row * 32 : 0;
+    const uint64_t effective_kv_layers = (uint64_t)std::max(1, kv_layers);
+    const uint64_t prefix_cache = use_prefix_cache ? both_prefixes * cache_row * effective_kv_layers : 0;
 
     // bf16 one-block workspace envelope calibrated against t2i and edit
     // include the larger prefill/decode mask and both cfg scratch cache pools
@@ -189,8 +254,17 @@ bool configure_auto_low_vram(RuntimeConfig& config, int width, int height, int p
         return false;
     const uint64_t estimate = transformer_weights + prefix_cache + workspace;
     uint64_t selected = 0;
-    const bool fits = select_transformer_memory(config, budget, separate_host, transformer_weights, prefix_cache, upload_cache, workspace, selected);
+    const bool fits = select_transformer_memory(config, budget, separate_host, transformer_weights, prefix_cache, upload_cache, workspace, (int)effective_kv_layers, selected);
     auto megabytes = [&](uint64_t bytes) { return (unsigned long long)(bytes / mib + (bytes % mib != 0)); };
+    char kv_loc_buf[32];
+    if (!use_prefix_cache)
+        std::snprintf(kv_loc_buf, sizeof(kv_loc_buf), "disabled");
+    else if (!config.use_kvcache_in_host_memory)
+        std::snprintf(kv_loc_buf, sizeof(kv_loc_buf), "gpu");
+    else if (config.kvcache_gpu_layers > 0)
+        std::snprintf(kv_loc_buf, sizeof(kv_loc_buf), "hybrid(%d/%d)", config.kvcache_gpu_layers, (int)effective_kv_layers);
+    else
+        std::snprintf(kv_loc_buf, sizeof(kv_loc_buf), "host");
     log_message(
         LogLevel::Info,
         "vram",
@@ -200,7 +274,7 @@ bool configure_auto_low_vram(RuntimeConfig& config, int width, int height, int p
         megabytes(budget),
         megabytes(estimate),
         megabytes(prefix_cache),
-        use_prefix_cache ? (config.use_kvcache_in_host_memory ? "host" : "gpu") : "disabled",
+        kv_loc_buf,
         megabytes(selected));
     if (!fits)
     {

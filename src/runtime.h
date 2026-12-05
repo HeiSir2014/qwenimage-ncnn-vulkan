@@ -60,6 +60,9 @@ struct RuntimeConfig
     uint64_t gpu_memory_budget = UINT64_MAX;
     bool use_weights_in_host_memory = false;
     bool use_kvcache_in_host_memory = false;
+    // Number of leading transformer blocks whose prefix KV cache stays in GPU VRAM when
+    // use_kvcache_in_host_memory is true (<= 0 = all host, 1..31 = hybrid; ignored when false).
+    int kvcache_gpu_layers = -1;
     bool use_local_pool_allocator = true;
     bool use_winograd_convolution = true;
 
@@ -79,8 +82,11 @@ RuntimeConfig normalize_runtime_config(RuntimeConfig config = {});
 // capture the budget before loading any model stage
 bool initialize_memory_budget(RuntimeConfig& config);
 
+// total physical host RAM in bytes (0 if unavailable)
+uint64_t get_system_memory_bytes();
+
 // resolve the transformer policy once the actual prefix lengths are available
-bool configure_auto_low_vram(RuntimeConfig& config, int width, int height, int prefix_tokens, int negative_prefix_tokens, uint64_t transformer_weights, bool use_prefix_cache = true);
+bool configure_auto_low_vram(RuntimeConfig& config, int width, int height, int prefix_tokens, int negative_prefix_tokens, uint64_t transformer_weights, bool use_prefix_cache = true, int kv_layers = 32);
 
 #if NCNN_VULKAN
 bool has_separate_host_heap(const ncnn::VulkanDevice* vkdev);

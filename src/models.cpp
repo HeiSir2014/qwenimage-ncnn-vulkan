@@ -34,7 +34,7 @@ std::string join_tokens(const std::vector<std::string>& tokens)
     return line;
 }
 
-bool make_transformer_kvcache_param(const std::string& path, std::string& param)
+bool make_sdpa_kvcache_param(const std::string& path, char prefix_char, int expected_blocks, std::string& param)
 {
     std::ifstream file(path);
     if (!file)
@@ -96,22 +96,22 @@ bool make_transformer_kvcache_param(const std::string& path, std::string& param)
             return false;
 
         const std::string& name = tokens[1];
-        if (name.size() < 5 || name[0] != 'b'
+        if (name.size() < 5 || name[0] != prefix_char
             || name[1] < '0' || name[1] > '9'
             || name[2] < '0' || name[2] > '9')
             return false;
         const int block = (name[1] - '0') * 10 + name[2] - '0';
-        if (block >= 32 || name.compare(3, 5, "_sdpa") != 0)
+        if (block >= expected_blocks || name.compare(3, 5, "_sdpa") != 0)
             return false;
 
         char suffix[8];
         char layer_name[32];
         std::snprintf(suffix, sizeof(suffix), "%02d", block);
-        std::snprintf(layer_name, sizeof(layer_name), "kvcache_input_%02d", block);
-        const std::string key_in = std::string("b") + suffix + "_cache_k_in";
-        const std::string value_in = std::string("b") + suffix + "_cache_v_in";
-        const std::string key_out = std::string("b") + suffix + "_cache_k_out";
-        const std::string value_out = std::string("b") + suffix + "_cache_v_out";
+        const std::string p(1, prefix_char);
+        const std::string key_in = p + suffix + "_cache_k_in";
+        const std::string value_in = p + suffix + "_cache_v_in";
+        const std::string key_out = p + suffix + "_cache_k_out";
+        const std::string value_out = p + suffix + "_cache_v_out";
 
         std::vector<std::string> upgraded;
         upgraded.reserve(tokens.size() + 6);
@@ -141,13 +141,13 @@ bool make_transformer_kvcache_param(const std::string& path, std::string& param)
             upgraded.push_back("7=1");
         transformed[i] = join_tokens(upgraded);
 
-        std::snprintf(layer_name, sizeof(layer_name), "kvcache_k_%02d", block);
+        std::snprintf(layer_name, sizeof(layer_name), "kvcache_%c_k_%02d", prefix_char, block);
         input_layers.push_back(std::string("Input ") + layer_name + " 0 1 " + key_in);
-        std::snprintf(layer_name, sizeof(layer_name), "kvcache_v_%02d", block);
+        std::snprintf(layer_name, sizeof(layer_name), "kvcache_%c_v_%02d", prefix_char, block);
         input_layers.push_back(std::string("Input ") + layer_name + " 0 1 " + value_in);
     }
 
-    if (sdpa_count != 32)
+    if (sdpa_count != expected_blocks)
         return false;
     if (cached_sdpa_count == sdpa_count)
     {
@@ -156,11 +156,11 @@ bool make_transformer_kvcache_param(const std::string& path, std::string& param)
             param += source_line + '\n';
         return true;
     }
-    if (cached_sdpa_count != 0 || input_layers.size() != 64)
+    if (cached_sdpa_count != 0 || (int)input_layers.size() != expected_blocks * 2)
         return false;
 
     std::ostringstream counts;
-    counts << layer_count + 64 << ' ' << blob_count + 128;
+    counts << layer_count + expected_blocks * 2 << ' ' << blob_count + expected_blocks * 4;
     param = lines[0] + '\n' + counts.str() + '\n';
     for (const std::string& input_layer : input_layers)
         param += input_layer + '\n';
@@ -225,23 +225,14 @@ bool load_transformer_blocks_net(ncnn::Net& net, const ModelFiles& files, const 
     net.opt.lightmode = true;
 
     std::string param;
-    if (controlnet)
-    {
-        std::ifstream file(files.param);
-        if (!file)
-            return false;
-        std::ostringstream contents;
-        contents << file.rdbuf();
-        param = contents.str();
-        if (param.empty() || !append_control_projection_graph(param, control_scale))
-        {
-            fprintf(stderr, "failed to prepare in-memory ControlNet graph %s\n", files.param.c_str());
-            return false;
-        }
-    }
-    else if (!make_transformer_kvcache_param(files.param, param))
+    if (!make_sdpa_kvcache_param(files.param, 'b', 32, param))
     {
         fprintf(stderr, "failed to prepare transformer KV-cache param %s\n", files.param.c_str());
+        return false;
+    }
+    if (controlnet && !append_control_projection_graph(param, control_scale))
+    {
+        fprintf(stderr, "failed to prepare in-memory ControlNet graph %s\n", files.param.c_str());
         return false;
     }
     register_quant_gemm_layer(net);
@@ -541,7 +532,14 @@ bool QwenModelSet::load_transformer(const ModelPaths& paths, const RuntimeConfig
         controlnet_bin.replace(controlnet_bin.size() - suffix.size(), suffix.size(), ".bin");
         if (controlnet_path == paths.controlnet.param)
             controlnet_bin = paths.controlnet.bin;
-        if (transformer_controlnet->load_param(controlnet_path.c_str()) != 0
+        std::string control_param;
+        if (!make_sdpa_kvcache_param(controlnet_path, 'c', 16, control_param))
+        {
+            fprintf(stderr, "failed to prepare ControlNet KV-cache param %s\n", controlnet_path.c_str());
+            unload_transformer();
+            return false;
+        }
+        if (transformer_controlnet->load_param_mem(control_param.c_str()) != 0
             || transformer_controlnet->load_model(controlnet_bin.c_str()) != 0)
         {
             fprintf(stderr, "failed to load executable ControlNet graph %s\n", controlnet_path.c_str());

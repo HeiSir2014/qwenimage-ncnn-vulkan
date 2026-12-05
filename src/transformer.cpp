@@ -75,39 +75,6 @@ void make_axis(double position, int dim, float* cos, float* sin)
     }
 }
 
-bool make_joint_modulation(const ncnn::Mat& source, int prefix_rows, int target_rows, std::array<ncnn::Mat, 4>& expanded)
-{
-    const int rows = prefix_rows + target_rows;
-    if (source.dims != 2 || source.w != kModulationDim || source.h != 2 || source.elempack != 1 || source.elembits() != 32 || prefix_rows <= 0 || target_rows <= 0)
-        return false;
-    for (int part = 0; part < 4; part++)
-    {
-        expanded[part].create(kHiddenDim, rows);
-        if (expanded[part].empty())
-            return false;
-        for (int row = 0; row < prefix_rows; row++)
-            std::memcpy(expanded[part].row(row), source.row(1) + (size_t)part * kHiddenDim, (size_t)kHiddenDim * sizeof(float));
-        for (int row = 0; row < target_rows; row++)
-            std::memcpy(expanded[part].row(prefix_rows + row), source.row(0) + (size_t)part * kHiddenDim, (size_t)kHiddenDim * sizeof(float));
-    }
-    return true;
-}
-
-bool make_joint_hidden(const ncnn::Mat& prefix, const ncnn::Mat& target, ncnn::Mat& joint)
-{
-    if (!valid_hidden(prefix, prefix.h) || !valid_hidden(target, target.h)
-        || prefix.elembits() != 32 || target.elembits() != 32 || prefix.elempack != 1 || target.elempack != 1)
-        return false;
-    joint.create(kHiddenDim, prefix.h + target.h);
-    if (joint.empty())
-        return false;
-    for (int i = 0; i < prefix.h; i++)
-        std::memcpy(joint.row(i), prefix.row(i), (size_t)kHiddenDim * sizeof(float));
-    for (int i = 0; i < target.h; i++)
-        std::memcpy(joint.row(prefix.h + i), target.row(i), (size_t)kHiddenDim * sizeof(float));
-    return true;
-}
-
 bool make_modulation_rows(const ncnn::Mat& source, int source_row, int rows, std::array<ncnn::Mat, 4>& expanded)
 {
     if (source.dims != 2 || source.w != kModulationDim || source.h != 2 || source.elempack != 1 || source.elembits() != 32 || source_row < 0 || source_row >= source.h || rows <= 0)
@@ -404,10 +371,9 @@ bool QwenTransformer::initialize_block_blobs()
         b.cache_v_in = find_blob(p + "_cache_v_in");
         b.cache_k_out = find_blob(p + "_cache_k_out");
         b.cache_v_out = find_blob(p + "_cache_v_out");
-        const bool controlnet = models_.transformer_controlnet != nullptr;
         if (b.residual < 0 || b.normalized < 0 || b.output < 0 || b.mask < 0
             || b.cos_q < 0 || b.cos_k < 0 || b.sin_q < 0 || b.sin_k < 0
-            || (!controlnet && (b.cache_k_in < 0 || b.cache_v_in < 0 || b.cache_k_out < 0 || b.cache_v_out < 0))
+            || b.cache_k_in < 0 || b.cache_v_in < 0 || b.cache_k_out < 0 || b.cache_v_out < 0
             || b.modulation[0] < 0 || b.modulation[1] < 0 || b.modulation[2] < 0 || b.modulation[3] < 0)
         {
             fprintf(stderr, "transformer block %02d blob map invalid: residual=%d normalized=%d mod=%d,%d,%d,%d rope=%d,%d,%d,%d mask=%d output=%d cache=%d,%d,%d,%d\n",
@@ -441,6 +407,10 @@ bool QwenTransformer::initialize_block_blobs()
             control_net_blobs_.output[i] = find_control_blob(std::string(prefix) + "_state");
             std::snprintf(name, sizeof(name), "control_after_%02d_output", i);
             control_net_blobs_.after_output[i] = find_control_blob(name);
+            control_net_blobs_.cache_k_in[i] = find_control_blob(std::string(prefix) + "_cache_k_in");
+            control_net_blobs_.cache_v_in[i] = find_control_blob(std::string(prefix) + "_cache_v_in");
+            control_net_blobs_.cache_k_out[i] = find_control_blob(std::string(prefix) + "_cache_k_out");
+            control_net_blobs_.cache_v_out[i] = find_control_blob(std::string(prefix) + "_cache_v_out");
             for (int j = 0; j < 4; j++)
                 control_net_blobs_.modulation[i][j] = find_control_blob(std::string(prefix) + "_" + mod_suffixes[j]);
         }
@@ -452,7 +422,9 @@ bool QwenTransformer::initialize_block_blobs()
         for (int i = 0; i < 16; i++)
         {
             if (control_net_blobs_.hidden[i] < 0 || control_net_blobs_.output[i] < 0
-                || control_net_blobs_.after_output[i] < 0)
+                || control_net_blobs_.after_output[i] < 0
+                || control_net_blobs_.cache_k_in[i] < 0 || control_net_blobs_.cache_v_in[i] < 0
+                || control_net_blobs_.cache_k_out[i] < 0 || control_net_blobs_.cache_v_out[i] < 0)
                 return false;
             for (int j = 0; j < 4; j++)
                 if (control_net_blobs_.modulation[i][j] < 0)
@@ -587,17 +559,26 @@ bool QwenTransformer::prepare_prefix(const ncnn::Mat& hidden, const ncnn::Mat& m
     return true;
 }
 
-bool QwenTransformer::prepare_controlnet(const ncnn::Mat& control_context, const ncnn::Mat& cos, const ncnn::Mat& sin, const ncnn::Mat& mask)
+bool QwenTransformer::prepare_controlnet(const ncnn::Mat& control_context, const ncnn::Mat& prefix_hidden, const ncnn::Mat& modulation, const ncnn::Mat& prefix_cos, const ncnn::Mat& prefix_sin, const ncnn::Mat& prefix_mask)
 {
-    control_before_.release();
+    control_ready_ = false;
+    prefix_ready_ = false;
+    control_before_target_.release();
 #if NCNN_VULKAN
-    control_before_vk_.release();
+    control_before_target_vk_.release();
+    target_cos_vk_.release();
+    target_sin_vk_.release();
+    target_mask_vk_.release();
 #endif
-    if (!models_.transformer_controlnet
+    std::array<ncnn::Mat, 4> prefix_modulation;
+    if (!models_.transformer_controlnet || !models_.transformer_blocks
+        || prefix_tokens_ <= 0 || image_tokens_ <= 0
         || !is_matrix(control_context, 129, image_tokens_)
-        || !is_matrix(cos, kRopeDim, joint_tokens_) || !is_matrix(sin, kRopeDim, joint_tokens_)
-        || !is_matrix(mask, joint_tokens_, joint_tokens_)
-        || !valid_hidden(prefix_hidden_, prefix_tokens_) || prefix_hidden_.elembits() != 32)
+        || !valid_hidden(prefix_hidden, prefix_tokens_)
+        || !is_matrix(prefix_cos, kRopeDim, prefix_tokens_)
+        || !is_matrix(prefix_sin, kRopeDim, prefix_tokens_)
+        || !is_matrix(prefix_mask, prefix_tokens_, prefix_tokens_)
+        || !make_modulation_rows(modulation, 1, prefix_tokens_, prefix_modulation))
         return false;
     if (!initialize_block_blobs())
     {
@@ -650,60 +631,138 @@ bool QwenTransformer::prepare_controlnet(const ncnn::Mat& control_context, const
         return false;
     }
 
-    ncnn::Mat control_joint;
-    control_joint.create(kHiddenDim, joint_tokens_, image_features.elemsize, 1);
-    if (control_joint.empty())
+    ncnn::Mat prefix_zeros;
+    prefix_zeros.create(kHiddenDim, prefix_tokens_, image_features.elemsize, 1);
+    if (prefix_zeros.empty())
         return false;
-    std::memset(control_joint.data, 0, control_joint.total() * control_joint.elemsize);
-    const size_t row_bytes = (size_t)kHiddenDim * image_features.elemsize;
-    for (int i = 0; i < image_tokens_; i++)
-        std::memcpy(control_joint.row(target_row_begin_ + i), image_features.row(i), row_bytes);
-    image_features.release();
+    std::memset(prefix_zeros.data, 0, prefix_zeros.total() * prefix_zeros.elemsize);
 
+    prefix_cache_.clear();
+    prefix_cache_.resize(kTransformerBlocks);
+    control_prefix_cache_.clear();
+    control_prefix_cache_.resize(16);
+    prefix_kvcache_allocator_.reset(new ncnn::PoolAllocator());
+    decode_kvcache_allocator_.reset(new ncnn::PoolAllocator());
 #if NCNN_VULKAN
+    prefix_kvcache_vkallocator_.reset();
+    decode_kvcache_vkallocator_.reset();
     if (use_vulkan)
     {
         const ncnn::Net& controlnet = *models_.transformer_controlnet;
-        ncnn::VkCompute before_cmd(controlnet.vulkan_device());
-        ncnn::VkMat control_joint_vk;
-        before_cmd.record_upload(control_joint, control_joint_vk, controlnet.opt);
-        ncnn::Extractor before_ex = controlnet.create_extractor();
-        if (control_joint_vk.empty()
-            || before_ex.input(control_net_blobs_.before_input, control_joint_vk) != 0
-            || before_ex.extract(control_net_blobs_.before_output, control_before_vk_, before_cmd) != 0
-            || before_cmd.submit_and_wait() != 0 || control_before_vk_.empty()
-            || control_before_vk_.dims != 2 || control_before_vk_.w != kHiddenDim
-            || control_before_vk_.h * control_before_vk_.elempack != joint_tokens_)
+        const ncnn::Net& blocks_net = *models_.transformer_blocks;
+        prefix_kvcache_vkallocator_.reset(new ncnn::VkBlobAllocator(blocks_net.vulkan_device()));
+        decode_kvcache_vkallocator_.reset(new ncnn::VkBlobAllocator(blocks_net.vulkan_device()));
+        ncnn::Option persistent_opt = blocks_net.opt;
+        persistent_opt.blob_vkallocator = prefix_kvcache_vkallocator_.get();
+
+        ncnn::VkMat control_before_prefix_vk;
+        {
+            ncnn::VkCompute before_cmd(controlnet.vulkan_device());
+            ncnn::VkMat prefix_zeros_vk;
+            before_cmd.record_upload(prefix_zeros, prefix_zeros_vk, controlnet.opt);
+            ncnn::Extractor before_ex = controlnet.create_extractor();
+            if (prefix_zeros_vk.empty()
+                || before_ex.input(control_net_blobs_.before_input, prefix_zeros_vk) != 0
+                || before_ex.extract(control_net_blobs_.before_output, control_before_prefix_vk, before_cmd) != 0
+                || before_cmd.submit_and_wait() != 0 || control_before_prefix_vk.empty()
+                || control_before_prefix_vk.dims != 2 || control_before_prefix_vk.w != kHiddenDim
+                || control_before_prefix_vk.h * control_before_prefix_vk.elempack != prefix_tokens_)
+                return false;
+        }
+        prefix_zeros.release();
+        {
+            ncnn::VkCompute before_cmd(controlnet.vulkan_device());
+            ncnn::VkMat target_feat_vk;
+            ncnn::VkMat target_before_tmp;
+            before_cmd.record_upload(image_features, target_feat_vk, controlnet.opt);
+            ncnn::Extractor before_ex = controlnet.create_extractor();
+            if (target_feat_vk.empty()
+                || before_ex.input(control_net_blobs_.before_input, target_feat_vk) != 0
+                || before_ex.extract(control_net_blobs_.before_output, target_before_tmp, before_cmd) != 0
+                || target_before_tmp.empty()
+                || target_before_tmp.dims != 2 || target_before_tmp.w != kHiddenDim
+                || target_before_tmp.h * target_before_tmp.elempack != image_tokens_)
+                return false;
+            before_cmd.record_clone(target_before_tmp, control_before_target_vk_, persistent_opt);
+            if (control_before_target_vk_.empty() || before_cmd.submit_and_wait() != 0)
+                return false;
+        }
+        image_features.release();
+
+        ncnn::VkMat prefix_hidden_vk;
+        std::array<ncnn::VkMat, 4> prefix_mod_vk;
+        ncnn::VkMat prefix_cos_vk;
+        ncnn::VkMat prefix_sin_vk;
+        ncnn::VkMat prefix_mask_vk;
+        {
+            ncnn::VkCompute upload_cmd(blocks_net.vulkan_device());
+            upload_cmd.record_upload(prefix_hidden, prefix_hidden_vk, blocks_net.opt);
+            for (int i = 0; i < 4; i++)
+                upload_cmd.record_upload(prefix_modulation[i], prefix_mod_vk[i], blocks_net.opt);
+            upload_cmd.record_upload(prefix_cos, prefix_cos_vk, blocks_net.opt);
+            upload_cmd.record_upload(prefix_sin, prefix_sin_vk, blocks_net.opt);
+            ncnn::Mat mask_storage;
+            if (!cast_mask_to_storage(prefix_mask, mask_storage, blocks_net.opt) || mask_storage.empty())
+                return false;
+            upload_cmd.record_clone(mask_storage, prefix_mask_vk, blocks_net.opt);
+            if (prefix_hidden_vk.empty() || prefix_cos_vk.empty() || prefix_sin_vk.empty() || prefix_mask_vk.empty())
+                return false;
+            for (int i = 0; i < 4; i++)
+                if (prefix_mod_vk[i].empty())
+                    return false;
+            if (upload_cmd.submit_and_wait() != 0)
+                return false;
+        }
+        control_ready_ = true;
+        ncnn::VkMat final_prefix_vk;
+        if (!run_control_blocks_vulkan(prefix_hidden_vk, control_before_prefix_vk, prefix_mod_vk, prefix_cos_vk, prefix_sin_vk, prefix_mask_vk, true, final_prefix_vk))
+        {
+            control_ready_ = false;
             return false;
+        }
+        if (!upload_control_static())
+        {
+            control_ready_ = false;
+            return false;
+        }
     }
     else
 #endif
     {
-        ncnn::Extractor before_ex = models_.transformer_controlnet->create_extractor();
-        if (before_ex.input(control_net_blobs_.before_input, control_joint) != 0
-            || before_ex.extract(control_net_blobs_.before_output, control_before_, 0) != 0)
-            return false;
-    }
-    control_joint.release();
-#if NCNN_VULKAN
-    if (!use_vulkan)
-#endif
-    {
-        if (!valid_hidden(control_before_, joint_tokens_))
+        ncnn::Mat control_before_prefix;
         {
-            fprintf(stderr, "ControlNet condition projection failed\n");
+            ncnn::Extractor before_ex = models_.transformer_controlnet->create_extractor();
+            if (before_ex.input(control_net_blobs_.before_input, prefix_zeros) != 0
+                || before_ex.extract(control_net_blobs_.before_output, control_before_prefix, 0) != 0
+                || !valid_hidden(control_before_prefix, prefix_tokens_))
+            {
+                fprintf(stderr, "ControlNet prefix condition projection failed\n");
+                return false;
+            }
+        }
+        prefix_zeros.release();
+        {
+            ncnn::Extractor before_ex = models_.transformer_controlnet->create_extractor();
+            if (before_ex.input(control_net_blobs_.before_input, image_features) != 0
+                || before_ex.extract(control_net_blobs_.before_output, control_before_target_, 0) != 0
+                || !valid_hidden(control_before_target_, image_tokens_))
+            {
+                fprintf(stderr, "ControlNet target condition projection failed\n");
+                return false;
+            }
+        }
+        image_features.release();
+        control_ready_ = true;
+        ncnn::Mat final_prefix;
+        if (!run_control_blocks_cpu(prefix_hidden, control_before_prefix, prefix_modulation, prefix_cos, prefix_sin, prefix_mask, true, final_prefix))
+        {
+            control_ready_ = false;
             return false;
         }
     }
 
-    joint_cos_ = cos;
-    joint_sin_ = sin;
-    joint_mask_ = mask;
-#if NCNN_VULKAN
-    if (use_vulkan && !upload_control_static())
-        return false;
-#endif
-    control_ready_ = true;
+    models_.clear_transformer_workspace();
+    prefix_ready_ = true;
     return true;
 }
 
@@ -711,16 +770,18 @@ bool QwenTransformer::prepare_controlnet(const ncnn::Mat& control_context, const
 bool QwenTransformer::upload_control_static()
 {
     const ncnn::Net& net = *models_.transformer_blocks;
+    ncnn::Option persistent_opt = net.opt;
+    persistent_opt.blob_vkallocator = prefix_kvcache_vkallocator_.get();
     ncnn::VkCompute cmd(net.vulkan_device());
-    cmd.record_upload(joint_cos_, joint_cos_vk_, net.opt);
-    cmd.record_upload(joint_sin_, joint_sin_vk_, net.opt);
+    cmd.record_upload(target_cos_, target_cos_vk_, persistent_opt);
+    cmd.record_upload(target_sin_, target_sin_vk_, persistent_opt);
     ncnn::Mat mask_storage;
-    if (!cast_mask_to_storage(joint_mask_, mask_storage, net.opt))
+    if (!cast_mask_to_storage(target_mask_, mask_storage, persistent_opt))
         return false;
-    if (control_before_vk_.empty() || joint_cos_vk_.empty() || joint_sin_vk_.empty() || mask_storage.empty())
+    if (control_before_target_vk_.empty() || target_cos_vk_.empty() || target_sin_vk_.empty() || mask_storage.empty())
         return false;
-    cmd.record_clone(mask_storage, joint_mask_vk_, net.opt);
-    return !joint_mask_vk_.empty() && cmd.submit_and_wait() == 0;
+    cmd.record_clone(mask_storage, target_mask_vk_, persistent_opt);
+    return !target_mask_vk_.empty() && cmd.submit_and_wait() == 0;
 }
 #endif
 
@@ -735,29 +796,13 @@ bool QwenTransformer::prepare_text_to_image(const ncnn::Mat& text, const ncnn::M
         return false;
 
     const bool controlnet = models_.transformer_controlnet != nullptr;
-    if (controlnet)
-    {
-        prefix_tokens_ = text_tokens_;
-        target_row_begin_ = prefix_tokens_;
-        joint_tokens_ = sequence;
-        if (!project_text(text, prefix_hidden_, 0))
-            return false;
-        joint_cos_ = cos;
-        joint_sin_ = sin;
-        joint_mask_ = mask;
-        if (!prepare_controlnet(control_context, joint_cos_, joint_sin_, joint_mask_))
-            return false;
-        prefix_ready_ = true;
-        return true;
-    }
-
     ncnn::Mat prefix_hidden;
     ncnn::Mat modulation;
     ncnn::Mat temb;
     ncnn::Mat prefix_cos;
     ncnn::Mat prefix_sin;
     ncnn::Mat prefix_mask;
-    if (!project_text(text, prefix_hidden) || !run_time_condition(first_timestep, modulation, temb)
+    if (!project_text(text, prefix_hidden, controlnet ? 0 : 1) || !run_time_condition(first_timestep, modulation, temb)
         || !copy_rows(cos, 0, text_tokens_, kRopeDim, prefix_cos)
         || !copy_rows(sin, 0, text_tokens_, kRopeDim, prefix_sin)
         || !crop_square_prefix(mask, text_tokens_, prefix_mask)
@@ -767,6 +812,10 @@ bool QwenTransformer::prepare_text_to_image(const ncnn::Mat& text, const ncnn::M
         return false;
 
     prefix_tokens_ = text_tokens_;
+    target_row_begin_ = prefix_tokens_;
+    joint_tokens_ = sequence;
+    if (controlnet)
+        return prepare_controlnet(control_context, prefix_hidden, modulation, prefix_cos, prefix_sin, prefix_mask);
     if (!prepare_prefix(prefix_hidden, modulation, prefix_cos, prefix_sin, prefix_mask))
         return false;
     return true;
@@ -815,87 +864,117 @@ bool QwenTransformer::run_blocks_cpu(ncnn::Mat hidden, const std::array<ncnn::Ma
 bool QwenTransformer::run_control_net_block_cpu(int block, const ncnn::Mat& hidden,
                                                        const std::array<ncnn::Mat, 4>& modulation,
                                                        const ncnn::Mat& cos, const ncnn::Mat& sin,
-                                                       const ncnn::Mat& mask, ncnn::Mat& output,
-                                                       ncnn::Mat& hint)
+                                                       const ncnn::Mat& mask, bool prefill,
+                                                       ncnn::Mat& output, ncnn::Mat& hint)
 {
     if (block < 0 || block >= 16 || !models_.transformer_controlnet)
         return false;
+    const int sequence = hidden.h * hidden.elempack;
     const ncnn::Net& net = *models_.transformer_controlnet;
     ncnn::Extractor ex = net.create_extractor();
+    ex.set_kvcache_allocator(prefill ? prefix_kvcache_allocator_.get() : decode_kvcache_allocator_.get());
+    ex.set_kvcache_max_seqlen_hint(prefill ? prefix_tokens_ : prefix_tokens_ + image_tokens_);
     if (ex.input(control_net_blobs_.hidden[block], hidden) != 0)
         return false;
     for (int i = 0; i < 4; i++)
         if (ex.input(control_net_blobs_.modulation[block][i], modulation[i]) != 0)
             return false;
+    ncnn::Mat empty;
+    const ncnn::Mat& key_cache = prefill ? empty : control_prefix_cache_[block].key;
+    const ncnn::Mat& value_cache = prefill ? empty : control_prefix_cache_[block].value;
     if (ex.input(control_net_blobs_.rope_cos, cos) != 0
         || ex.input(control_net_blobs_.rope_sin, sin) != 0
         || ex.input(control_net_blobs_.mask, mask) != 0
+        || ex.input(control_net_blobs_.cache_k_in[block], key_cache) != 0
+        || ex.input(control_net_blobs_.cache_v_in[block], value_cache) != 0
         || ex.extract(control_net_blobs_.output[block], output, 0) != 0
         || ex.extract(control_net_blobs_.after_output[block], hint, 0) != 0)
         return false;
-    return valid_hidden(output, joint_tokens_) && valid_hidden(hint, joint_tokens_);
+    if (prefill)
+    {
+        if (ex.extract(control_net_blobs_.cache_k_out[block], control_prefix_cache_[block].key, 1) != 0
+            || ex.extract(control_net_blobs_.cache_v_out[block], control_prefix_cache_[block].value, 1) != 0
+            || control_prefix_cache_[block].key.empty() || control_prefix_cache_[block].value.empty()
+            || control_prefix_cache_[block].key.h != prefix_tokens_
+            || control_prefix_cache_[block].value.h != prefix_tokens_)
+            return false;
+    }
+    return valid_hidden(output, sequence) && valid_hidden(hint, sequence);
 }
 
 bool QwenTransformer::run_control_blocks_cpu(const ncnn::Mat& hidden_input,
+                                              const ncnn::Mat& control_before,
                                               const std::array<ncnn::Mat, 4>& modulation,
                                               const ncnn::Mat& cos, const ncnn::Mat& sin,
-                                              const ncnn::Mat& mask, ncnn::Mat& output)
+                                              const ncnn::Mat& mask, bool prefill,
+                                              ncnn::Mat& output)
 {
-    if (!control_ready_ || !valid_hidden(hidden_input, joint_tokens_) || hidden_input.elembits() != 32
-        || !is_matrix(cos, kRopeDim, joint_tokens_) || !is_matrix(sin, kRopeDim, joint_tokens_)
-        || !is_matrix(mask, joint_tokens_, joint_tokens_))
+    const int sequence = hidden_input.h * hidden_input.elempack;
+    if (!control_ready_ || !valid_hidden(hidden_input, sequence) || !valid_hidden(control_before, sequence)
+        || !is_matrix(cos, kRopeDim, sequence) || !is_matrix(sin, kRopeDim, sequence)
+        || mask.dims != 2 || mask.h != sequence || mask.elempack != 1 || mask.elembits() != 32)
         return false;
     for (int i = 0; i < 4; i++)
-        if (!is_matrix(modulation[i], kHiddenDim, joint_tokens_))
+        if (!is_matrix(modulation[i], kHiddenDim, sequence))
             return false;
 
     const ncnn::Net& net = *models_.transformer_blocks;
-    auto run_base_block = [&](int block, const ncnn::Mat& hidden, ncnn::Mat& next) {
+    auto run_base_block = [&](int block, const ncnn::Mat& hidden, const ncnn::Mat* hint_ptr, int hint_idx, ncnn::Mat& next) {
         const BlockBlobs& b = block_blobs_[block];
         ncnn::Extractor ex = net.create_extractor();
+        ex.set_kvcache_allocator(prefill ? prefix_kvcache_allocator_.get() : decode_kvcache_allocator_.get());
+        ex.set_kvcache_max_seqlen_hint(prefill ? prefix_tokens_ : prefix_tokens_ + image_tokens_);
         if (ex.input(b.residual, hidden) != 0 || ex.input(b.normalized, hidden) != 0)
             return false;
         for (int i = 0; i < 4; i++)
             if (ex.input(b.modulation[i], modulation[i]) != 0)
                 return false;
+        ncnn::Mat empty;
+        const ncnn::Mat& key_cache = prefill ? empty : prefix_cache_[block].key;
+        const ncnn::Mat& value_cache = prefill ? empty : prefix_cache_[block].value;
         if (ex.input(b.cos_q, cos) != 0 || ex.input(b.cos_k, cos) != 0
             || ex.input(b.sin_q, sin) != 0 || ex.input(b.sin_k, sin) != 0
-            || ex.input(b.mask, mask) != 0)
+            || ex.input(b.mask, mask) != 0
+            || ex.input(b.cache_k_in, key_cache) != 0 || ex.input(b.cache_v_in, value_cache) != 0)
             return false;
-        return ex.extract(b.output, next, 0) == 0
-            && valid_hidden(next, joint_tokens_) && next.elembits() == 32;
+        if (hint_ptr && ex.input(control_blobs_.after_input[hint_idx], *hint_ptr) != 0)
+            return false;
+        const int out_blob = hint_ptr ? control_blobs_.add_output[hint_idx] : b.output;
+        if (ex.extract(out_blob, next, 0) != 0 || !valid_hidden(next, sequence))
+            return false;
+        if (prefill)
+        {
+            if (ex.extract(b.cache_k_out, prefix_cache_[block].key, 1) != 0
+                || ex.extract(b.cache_v_out, prefix_cache_[block].value, 1) != 0
+                || prefix_cache_[block].key.empty() || prefix_cache_[block].value.empty()
+                || prefix_cache_[block].key.h != prefix_tokens_ || prefix_cache_[block].value.h != prefix_tokens_)
+                return false;
+        }
+        return true;
     };
 
     ncnn::Extractor before = net.create_extractor();
     ncnn::Mat hidden = hidden_input;
     ncnn::Mat control;
-    if (before.input(control_blobs_.before_input, control_before_) != 0
+    if (before.input(control_blobs_.before_input, control_before) != 0
         || before.input(control_blobs_.base_input, hidden) != 0
         || before.extract(control_blobs_.add_before_output, control, 0) != 0
-        || !valid_hidden(control, joint_tokens_))
+        || !valid_hidden(control, sequence))
         return false;
 
     for (int i = 0; i < 16; i++)
     {
         ncnn::Mat control_next;
         ncnn::Mat hint;
-        ncnn::Mat base_next;
-        if (!run_control_net_block_cpu(i, control, modulation, cos, sin, mask, control_next, hint)
-            || !run_base_block(i * 2, hidden, base_next))
-            return false;
-
-        ncnn::Extractor add = net.create_extractor();
         ncnn::Mat added;
-        if (add.input(block_blobs_[i * 2].output, base_next) != 0
-            || add.input(control_blobs_.after_input[i], hint) != 0
-            || add.extract(control_blobs_.add_output[i], added, 0) != 0
-            || !valid_hidden(added, joint_tokens_))
+        if (!run_control_net_block_cpu(i, control, modulation, cos, sin, mask, prefill, control_next, hint)
+            || !run_base_block(i * 2, hidden, &hint, i, added))
             return false;
         hidden = added;
         control = control_next;
 
         ncnn::Mat odd_next;
-        if (!run_base_block(i * 2 + 1, hidden, odd_next))
+        if (!run_base_block(i * 2 + 1, hidden, nullptr, -1, odd_next))
         {
             fprintf(stderr, "base transformer block %d inference failed\n", i * 2 + 1);
             return false;
@@ -910,14 +989,23 @@ bool QwenTransformer::run_control_blocks_cpu(const ncnn::Mat& hidden_input,
 bool QwenTransformer::run_control_net_block_vulkan(int block, const ncnn::VkMat& hidden,
                                                      const std::array<ncnn::VkMat, 4>& modulation,
                                                      const ncnn::VkMat& cos, const ncnn::VkMat& sin,
-                                                     const ncnn::VkMat& mask, ncnn::VkMat& output,
-                                                     ncnn::VkMat& hint)
+                                                     const ncnn::VkMat& mask, bool prefill,
+                                                     const ncnn::Option& cache_opt,
+                                                     ncnn::VkMat& output, ncnn::VkMat& hint)
 {
     if (block < 0 || block >= 16 || !models_.transformer_controlnet || hidden.empty())
         return false;
+    const int sequence = hidden.h * hidden.elempack;
     const ncnn::Net& net = *models_.transformer_controlnet;
+    LayerCache& cache = control_prefix_cache_[block];
+    const int kv_slot = kTransformerBlocks + block;
+    const bool layer_in_host = config_.use_kvcache_in_host_memory
+        && (config_.kvcache_gpu_layers < 0 || kv_slot >= config_.kvcache_gpu_layers);
+
     ncnn::VkCompute cmd(net.vulkan_device());
     ncnn::Extractor ex = net.create_extractor();
+    ex.set_kvcache_vkallocator(prefill ? prefix_kvcache_vkallocator_.get() : decode_kvcache_vkallocator_.get());
+    ex.set_kvcache_max_seqlen_hint(prefill ? prefix_tokens_ : prefix_tokens_ + image_tokens_);
     if (ex.input(control_net_blobs_.hidden[block], hidden) != 0)
     {
         fprintf(stderr, "ControlNet block %d hidden input failed\n", block);
@@ -936,6 +1024,27 @@ bool QwenTransformer::run_control_net_block_vulkan(int block, const ncnn::VkMat&
         fprintf(stderr, "ControlNet block %d rope/mask input failed\n", block);
         return false;
     }
+
+    ncnn::VkMat key_cache;
+    ncnn::VkMat value_cache;
+    if (!prefill)
+    {
+        if (layer_in_host)
+        {
+            if (!upload_cache(cache.key, cache.key_layout, key_cache, cmd, cache_opt)
+                || !upload_cache(cache.value, cache.value_layout, value_cache, cmd, cache_opt))
+                return false;
+        }
+        else
+        {
+            key_cache = cache.key_vk;
+            value_cache = cache.value_vk;
+        }
+    }
+    if (ex.input(control_net_blobs_.cache_k_in[block], key_cache) != 0
+        || ex.input(control_net_blobs_.cache_v_in[block], value_cache) != 0)
+        return false;
+
     const int state_ret = ex.extract(control_net_blobs_.output[block], output, cmd);
     if (state_ret != 0)
     {
@@ -948,6 +1057,25 @@ bool QwenTransformer::run_control_net_block_vulkan(int block, const ncnn::VkMat&
         fprintf(stderr, "ControlNet block %d hint extraction failed: %d\n", block, hint_ret);
         return false;
     }
+    if (prefill)
+    {
+        if (ex.extract(control_net_blobs_.cache_k_out[block], key_cache, cmd) != 0
+            || ex.extract(control_net_blobs_.cache_v_out[block], value_cache, cmd) != 0
+            || key_cache.empty() || value_cache.empty()
+            || key_cache.h != prefix_tokens_ || value_cache.h != prefix_tokens_)
+            return false;
+        if (layer_in_host)
+        {
+            if (!download_cache(key_cache, cache.key, cache.key_layout, cmd, cache_opt)
+                || !download_cache(value_cache, cache.value, cache.value_layout, cmd, cache_opt))
+                return false;
+        }
+        else
+        {
+            cache.key_vk = key_cache;
+            cache.value_vk = value_cache;
+        }
+    }
     const int submit_ret = cmd.submit_and_wait();
     if (submit_ret != 0)
     {
@@ -956,18 +1084,23 @@ bool QwenTransformer::run_control_net_block_vulkan(int block, const ncnn::VkMat&
     }
     return !output.empty() && !hint.empty()
         && output.dims == 2 && output.w == kHiddenDim
-        && output.h * output.elempack == joint_tokens_
+        && output.h * output.elempack == sequence
         && hint.dims == 2 && hint.w == kHiddenDim
-        && hint.h * hint.elempack == joint_tokens_;
+        && hint.h * hint.elempack == sequence;
 }
 
 bool QwenTransformer::run_control_blocks_vulkan(const ncnn::VkMat& hidden_input,
+                                                 const ncnn::VkMat& control_before,
                                                  const std::array<ncnn::VkMat, 4>& modulation,
                                                  const ncnn::VkMat& cos, const ncnn::VkMat& sin,
-                                                 const ncnn::VkMat& mask, ncnn::VkMat& output)
+                                                 const ncnn::VkMat& mask, bool prefill,
+                                                 ncnn::VkMat& output)
 {
+    const int sequence = hidden_input.h * hidden_input.elempack;
     if (!control_ready_ || hidden_input.empty() || hidden_input.dims != 2
-        || hidden_input.w != kHiddenDim || hidden_input.h * hidden_input.elempack != joint_tokens_
+        || hidden_input.w != kHiddenDim || sequence <= 0
+        || control_before.empty() || control_before.dims != 2 || control_before.w != kHiddenDim
+        || control_before.h * control_before.elempack != sequence
         || cos.empty() || sin.empty() || mask.empty())
         return false;
     for (int i = 0; i < 4; i++)
@@ -975,10 +1108,22 @@ bool QwenTransformer::run_control_blocks_vulkan(const ncnn::VkMat& hidden_input,
             return false;
 
     const ncnn::Net& net = *models_.transformer_blocks;
-    auto run_base_block = [&](int block, const ncnn::VkMat& hidden, ncnn::VkMat& next) {
+    if (prefill && config_.use_kvcache_in_host_memory && net.opt.staging_vkallocator)
+        net.opt.staging_vkallocator->clear();
+
+    ncnn::Option cache_opt = net.opt;
+    cache_opt.blob_allocator = prefix_kvcache_allocator_.get();
+    cache_opt.blob_vkallocator = prefix_kvcache_vkallocator_.get();
+
+    auto run_base_block = [&](int block, const ncnn::VkMat& hidden, const ncnn::VkMat* hint_ptr, int hint_idx, ncnn::VkMat& next) {
         const BlockBlobs& b = block_blobs_[block];
+        LayerCache& cache = prefix_cache_[block];
+        const bool layer_in_host = config_.use_kvcache_in_host_memory
+            && (config_.kvcache_gpu_layers < 0 || block >= config_.kvcache_gpu_layers);
         ncnn::VkCompute cmd(net.vulkan_device());
         ncnn::Extractor ex = net.create_extractor();
+        ex.set_kvcache_vkallocator(prefill ? prefix_kvcache_vkallocator_.get() : decode_kvcache_vkallocator_.get());
+        ex.set_kvcache_max_seqlen_hint(prefill ? prefix_tokens_ : prefix_tokens_ + image_tokens_);
         if (ex.input(b.residual, hidden) != 0 || ex.input(b.normalized, hidden) != 0)
             return false;
         for (int i = 0; i < 4; i++)
@@ -988,16 +1133,60 @@ bool QwenTransformer::run_control_blocks_vulkan(const ncnn::VkMat& hidden_input,
             || ex.input(b.sin_q, sin) != 0 || ex.input(b.sin_k, sin) != 0
             || ex.input(b.mask, mask) != 0)
             return false;
-        return ex.extract(b.output, next, cmd) == 0 && cmd.submit_and_wait() == 0
-            && !next.empty() && next.dims == 2 && next.w == kHiddenDim
-            && next.h * next.elempack == joint_tokens_;
+
+        ncnn::VkMat key_cache;
+        ncnn::VkMat value_cache;
+        if (!prefill)
+        {
+            if (layer_in_host)
+            {
+                if (!upload_cache(cache.key, cache.key_layout, key_cache, cmd, cache_opt)
+                    || !upload_cache(cache.value, cache.value_layout, value_cache, cmd, cache_opt))
+                    return false;
+            }
+            else
+            {
+                key_cache = cache.key_vk;
+                value_cache = cache.value_vk;
+            }
+        }
+        if (ex.input(b.cache_k_in, key_cache) != 0 || ex.input(b.cache_v_in, value_cache) != 0)
+            return false;
+        if (hint_ptr && ex.input(control_blobs_.after_input[hint_idx], *hint_ptr) != 0)
+            return false;
+
+        const int out_blob = hint_ptr ? control_blobs_.add_output[hint_idx] : b.output;
+        if (ex.extract(out_blob, next, cmd) != 0 || next.empty() || next.dims != 2
+            || next.w != kHiddenDim || next.h * next.elempack != sequence)
+            return false;
+
+        if (prefill)
+        {
+            if (ex.extract(b.cache_k_out, key_cache, cmd) != 0
+                || ex.extract(b.cache_v_out, value_cache, cmd) != 0
+                || key_cache.empty() || value_cache.empty()
+                || key_cache.h != prefix_tokens_ || value_cache.h != prefix_tokens_)
+                return false;
+            if (layer_in_host)
+            {
+                if (!download_cache(key_cache, cache.key, cache.key_layout, cmd, cache_opt)
+                    || !download_cache(value_cache, cache.value, cache.value_layout, cmd, cache_opt))
+                    return false;
+            }
+            else
+            {
+                cache.key_vk = key_cache;
+                cache.value_vk = value_cache;
+            }
+        }
+        return cmd.submit_and_wait() == 0;
     };
 
     ncnn::VkCompute before_cmd(net.vulkan_device());
     ncnn::Extractor before = net.create_extractor();
     ncnn::VkMat hidden = hidden_input;
     ncnn::VkMat control;
-    if (before.input(control_blobs_.before_input, control_before_vk_) != 0
+    if (before.input(control_blobs_.before_input, control_before) != 0
         || before.input(control_blobs_.base_input, hidden) != 0
         || before.extract(control_blobs_.add_before_output, control, before_cmd) != 0
         || before_cmd.submit_and_wait() != 0 || control.empty())
@@ -1007,34 +1196,23 @@ bool QwenTransformer::run_control_blocks_vulkan(const ncnn::VkMat& hidden_input,
     {
         ncnn::VkMat control_next;
         ncnn::VkMat hint;
-        ncnn::VkMat base_next;
-        if (!run_control_net_block_vulkan(i, control, modulation, cos, sin, mask,
+        ncnn::VkMat added;
+        if (!run_control_net_block_vulkan(i, control, modulation, cos, sin, mask, prefill, cache_opt,
                                           control_next, hint))
         {
             fprintf(stderr, "ControlNet block %d inference failed\n", i);
             return false;
         }
-        if (!run_base_block(i * 2, hidden, base_next))
+        if (!run_base_block(i * 2, hidden, &hint, i, added))
         {
-            fprintf(stderr, "base transformer block %d inference failed\n", i * 2);
-            return false;
-        }
-        ncnn::VkCompute add_cmd(net.vulkan_device());
-        ncnn::Extractor add = net.create_extractor();
-        ncnn::VkMat added;
-        if (add.input(block_blobs_[i * 2].output, base_next) != 0
-            || add.input(control_blobs_.after_input[i], hint) != 0
-            || add.extract(control_blobs_.add_output[i], added, add_cmd) != 0
-            || add_cmd.submit_and_wait() != 0 || added.empty())
-        {
-            fprintf(stderr, "ControlNet hint %d injection failed\n", i);
+            fprintf(stderr, "base transformer block %d + hint injection failed\n", i * 2);
             return false;
         }
         hidden = added;
         control = control_next;
 
         ncnn::VkMat odd_next;
-        if (!run_base_block(i * 2 + 1, hidden, odd_next))
+        if (!run_base_block(i * 2 + 1, hidden, nullptr, -1, odd_next))
         {
             fprintf(stderr, "base transformer block %d inference failed\n", i * 2 + 1);
             return false;
@@ -1163,11 +1341,13 @@ bool QwenTransformer::run_blocks_vulkan(ncnn::VkMat hidden, const std::array<ncn
         if (ex.input(b.cos_q, cos_vk) != 0 || ex.input(b.cos_k, cos_vk) != 0 || ex.input(b.sin_q, sin_vk) != 0 || ex.input(b.sin_k, sin_vk) != 0 || ex.input(b.mask, mask_vk) != 0)
             return false;
 
+        const bool layer_in_host = config_.use_kvcache_in_host_memory
+            && (config_.kvcache_gpu_layers < 0 || block >= config_.kvcache_gpu_layers);
         ncnn::VkMat key_cache;
         ncnn::VkMat value_cache;
         if (!prefill)
         {
-            if (config_.use_kvcache_in_host_memory)
+            if (layer_in_host)
             {
                 if (!upload_cache(cache.key, cache.key_layout, key_cache, cmd, cache_opt) || !upload_cache(cache.value, cache.value_layout, value_cache, cmd, cache_opt))
                     return false;
@@ -1187,7 +1367,7 @@ bool QwenTransformer::run_blocks_vulkan(ncnn::VkMat hidden, const std::array<ncn
         {
             if (ex.extract(b.cache_k_out, key_cache, cmd) != 0 || ex.extract(b.cache_v_out, value_cache, cmd) != 0 || key_cache.empty() || value_cache.empty() || key_cache.h != prefix_tokens_ || value_cache.h != prefix_tokens_)
                 return false;
-            if (config_.use_kvcache_in_host_memory)
+            if (layer_in_host)
             {
                 if (!download_cache(key_cache, cache.key, cache.key_layout, cmd, cache_opt) || !download_cache(value_cache, cache.value, cache.value_layout, cmd, cache_opt))
                     return false;
@@ -1267,18 +1447,16 @@ bool QwenTransformer::run_target(const ncnn::Mat& latents, float timestep, ncnn:
 
 bool QwenTransformer::run_control_target(const ncnn::Mat& latents, const ncnn::Mat& timestep_modulation, const ncnn::Mat& temb, ncnn::Mat& noise)
 {
-    if (!control_ready_ || !valid_hidden(prefix_hidden_, prefix_tokens_)
+    if (!control_ready_
         || !is_matrix(timestep_modulation, kModulationDim, 2)
         || !is_matrix(temb, kHiddenDim, 2))
         return false;
-    std::array<ncnn::Mat, 4> modulation;
+    std::array<ncnn::Mat, 4> target_modulation;
     ncnn::Mat target_temb;
     ncnn::Mat target_hidden;
-    ncnn::Mat joint_hidden;
-    if (!make_joint_modulation(timestep_modulation, prefix_tokens_, image_tokens_, modulation)
+    if (!make_modulation_rows(timestep_modulation, 0, image_tokens_, target_modulation)
         || !expand_temb_row(temb, 0, image_tokens_, target_temb)
-        || !project_latents(latents, target_hidden, 0)
-        || !make_joint_hidden(prefix_hidden_, target_hidden, joint_hidden))
+        || !project_latents(latents, target_hidden, 0))
         return false;
 
     ncnn::Mat final_hidden;
@@ -1290,9 +1468,9 @@ bool QwenTransformer::run_control_target(const ncnn::Mat& latents, const ncnn::M
         std::array<ncnn::VkMat, 4> modulation_vk;
         {
             ncnn::VkCompute upload_cmd(net.vulkan_device());
-            upload_cmd.record_upload(joint_hidden, hidden_vk, net.opt);
+            upload_cmd.record_upload(target_hidden, hidden_vk, net.opt);
             for (int i = 0; i < 4; i++)
-                upload_cmd.record_upload(modulation[i], modulation_vk[i], net.opt);
+                upload_cmd.record_upload(target_modulation[i], modulation_vk[i], net.opt);
             if (hidden_vk.empty())
                 return false;
             for (int i = 0; i < 4; i++)
@@ -1302,7 +1480,7 @@ bool QwenTransformer::run_control_target(const ncnn::Mat& latents, const ncnn::M
                 return false;
         }
         ncnn::VkMat final_hidden_vk;
-        if (!run_control_blocks_vulkan(hidden_vk, modulation_vk, joint_cos_vk_, joint_sin_vk_, joint_mask_vk_, final_hidden_vk))
+        if (!run_control_blocks_vulkan(hidden_vk, control_before_target_vk_, modulation_vk, target_cos_vk_, target_sin_vk_, target_mask_vk_, false, final_hidden_vk))
             return false;
         ncnn::VkCompute download_cmd(net.vulkan_device());
         download_cmd.record_download(final_hidden_vk, final_hidden, net.opt);
@@ -1324,21 +1502,18 @@ bool QwenTransformer::run_control_target(const ncnn::Mat& latents, const ncnn::M
                 return false;
             final_hidden = fp32;
         }
-        if (!valid_hidden(final_hidden, joint_tokens_) || final_hidden.elembits() != 32)
+        if (!valid_hidden(final_hidden, image_tokens_) || final_hidden.elembits() != 32)
             return false;
     }
     else
 #endif
     {
-        if (!run_control_blocks_cpu(joint_hidden, modulation, joint_cos_, joint_sin_, joint_mask_, final_hidden))
+        if (!run_control_blocks_cpu(target_hidden, control_before_target_, target_modulation, target_cos_, target_sin_, target_mask_, false, final_hidden))
             return false;
     }
 
-    ncnn::Mat target_output;
-    if (!copy_rows(final_hidden, target_row_begin_, image_tokens_, kHiddenDim, target_output))
-        return false;
     ncnn::Extractor output = models_.transformer_output->create_extractor();
-    if (output.input("in0", target_output) != 0 || output.input("in1", target_temb) != 0)
+    if (output.input("in0", final_hidden) != 0 || output.input("in1", target_temb) != 0)
         return false;
     return output.extract("out0", noise) == 0 && is_matrix(noise, kLatentDim, image_tokens_);
 }
@@ -1413,24 +1588,16 @@ bool QwenTransformer::prepare_edit(const ncnn::Mat& condition_latents, const ncn
     prefix_tokens_ = prefix_tokens;
     target_row_begin_ = prefix_tokens;
     joint_tokens_ = sequence;
-    if (models_.transformer_controlnet)
-    {
-        prefix_hidden_ = prefix_hidden;
-        joint_cos_ = edit_cos;
-        joint_sin_ = edit_sin;
-        joint_mask_ = edit_mask;
-        edit_mask.release();
-        edit_cos.release();
-        edit_sin.release();
-        if (!prepare_controlnet(control_context, joint_cos_, joint_sin_, joint_mask_))
-            return false;
-        edit_ready_ = true;
-        prefix_ready_ = true;
-        return true;
-    }
     edit_mask.release();
     edit_cos.release();
     edit_sin.release();
+    if (models_.transformer_controlnet)
+    {
+        if (!prepare_controlnet(control_context, prefix_hidden, modulation, prefix_cos, prefix_sin, prefix_mask))
+            return false;
+        edit_ready_ = true;
+        return true;
+    }
     if (!prepare_prefix(prefix_hidden, modulation, prefix_cos, prefix_sin, prefix_mask))
         return false;
     edit_ready_ = true;

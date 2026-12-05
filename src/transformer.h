@@ -74,11 +74,16 @@ private:
         int modulation[16][4];
         int output[16];
         int after_output[16];
+        int cache_k_in[16];
+        int cache_v_in[16];
+        int cache_k_out[16];
+        int cache_v_out[16];
         ControlNetBlobs()
         {
             for (int i = 0; i < 16; i++)
             {
                 hidden[i] = output[i] = after_output[i] = -1;
+                cache_k_in[i] = cache_v_in[i] = cache_k_out[i] = cache_v_out[i] = -1;
                 for (int j = 0; j < 4; j++) modulation[i][j] = -1;
             }
         }
@@ -122,13 +127,13 @@ private:
     bool run_blocks_vulkan(ncnn::VkMat hidden, const std::array<ncnn::Mat, 4>& modulation, const ncnn::Mat& cos, const ncnn::Mat& sin, const ncnn::Mat& mask, bool prefill, ncnn::VkMat& output);
 #endif
     bool run_target(const ncnn::Mat& latents, float timestep, ncnn::Mat& noise);
-    bool prepare_controlnet(const ncnn::Mat& control_context, const ncnn::Mat& cos, const ncnn::Mat& sin, const ncnn::Mat& mask);
+    bool prepare_controlnet(const ncnn::Mat& control_context, const ncnn::Mat& prefix_hidden, const ncnn::Mat& modulation, const ncnn::Mat& prefix_cos, const ncnn::Mat& prefix_sin, const ncnn::Mat& prefix_mask);
     bool run_control_target(const ncnn::Mat& latents, const ncnn::Mat& timestep_modulation, const ncnn::Mat& temb, ncnn::Mat& noise);
-    bool run_control_net_block_cpu(int block, const ncnn::Mat& hidden, const std::array<ncnn::Mat, 4>& modulation, const ncnn::Mat& cos, const ncnn::Mat& sin, const ncnn::Mat& mask, ncnn::Mat& output, ncnn::Mat& hint);
-    bool run_control_blocks_cpu(const ncnn::Mat& hidden, const std::array<ncnn::Mat, 4>& modulation, const ncnn::Mat& cos, const ncnn::Mat& sin, const ncnn::Mat& mask, ncnn::Mat& output);
+    bool run_control_net_block_cpu(int block, const ncnn::Mat& hidden, const std::array<ncnn::Mat, 4>& modulation, const ncnn::Mat& cos, const ncnn::Mat& sin, const ncnn::Mat& mask, bool prefill, ncnn::Mat& output, ncnn::Mat& hint);
+    bool run_control_blocks_cpu(const ncnn::Mat& hidden, const ncnn::Mat& control_before, const std::array<ncnn::Mat, 4>& modulation, const ncnn::Mat& cos, const ncnn::Mat& sin, const ncnn::Mat& mask, bool prefill, ncnn::Mat& output);
 #if NCNN_VULKAN
-    bool run_control_net_block_vulkan(int block, const ncnn::VkMat& hidden, const std::array<ncnn::VkMat, 4>& modulation, const ncnn::VkMat& cos, const ncnn::VkMat& sin, const ncnn::VkMat& mask, ncnn::VkMat& output, ncnn::VkMat& hint);
-    bool run_control_blocks_vulkan(const ncnn::VkMat& hidden, const std::array<ncnn::VkMat, 4>& modulation, const ncnn::VkMat& cos, const ncnn::VkMat& sin, const ncnn::VkMat& mask, ncnn::VkMat& output);
+    bool run_control_net_block_vulkan(int block, const ncnn::VkMat& hidden, const std::array<ncnn::VkMat, 4>& modulation, const ncnn::VkMat& cos, const ncnn::VkMat& sin, const ncnn::VkMat& mask, bool prefill, const ncnn::Option& cache_opt, ncnn::VkMat& output, ncnn::VkMat& hint);
+    bool run_control_blocks_vulkan(const ncnn::VkMat& hidden, const ncnn::VkMat& control_before, const std::array<ncnn::VkMat, 4>& modulation, const ncnn::VkMat& cos, const ncnn::VkMat& sin, const ncnn::VkMat& mask, bool prefill, ncnn::VkMat& output);
     bool upload_control_static();
 #endif
 
@@ -142,11 +147,7 @@ private:
     bool control_ready_ = false;
     int joint_tokens_ = 0;
     int target_row_begin_ = 0;
-    ncnn::Mat prefix_hidden_;
-    ncnn::Mat control_before_;
-    ncnn::Mat joint_cos_;
-    ncnn::Mat joint_sin_;
-    ncnn::Mat joint_mask_;
+    ncnn::Mat control_before_target_;
     ControlBlobs control_blobs_;
     ControlNetBlobs control_net_blobs_;
     ncnn::Mat target_cos_;
@@ -156,14 +157,15 @@ private:
     std::unique_ptr<ncnn::PoolAllocator> prefix_kvcache_allocator_;
     std::unique_ptr<ncnn::PoolAllocator> decode_kvcache_allocator_;
 #if NCNN_VULKAN
-    ncnn::VkMat control_before_vk_;
-    ncnn::VkMat joint_cos_vk_;
-    ncnn::VkMat joint_sin_vk_;
-    ncnn::VkMat joint_mask_vk_;
     std::unique_ptr<ncnn::VkBlobAllocator> prefix_kvcache_vkallocator_;
     std::unique_ptr<ncnn::VkBlobAllocator> decode_kvcache_vkallocator_;
+    ncnn::VkMat control_before_target_vk_;
+    ncnn::VkMat target_cos_vk_;
+    ncnn::VkMat target_sin_vk_;
+    ncnn::VkMat target_mask_vk_;
 #endif
     std::vector<LayerCache> prefix_cache_;
+    std::vector<LayerCache> control_prefix_cache_;
     std::vector<int> joint_rows_;
 };
 }

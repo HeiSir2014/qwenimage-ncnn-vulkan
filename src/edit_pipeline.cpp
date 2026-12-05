@@ -475,7 +475,7 @@ bool QwenImageEditPipeline::generate(const EditRequest& request, EditTimings* ti
         {
             uint64_t transformer_weights = 0;
             if (!get_transformer_weight_size(paths_, transformer_weights, request.controlnet_path, request.lora_path)
-                || !configure_auto_low_vram(config_, request.width, request.height, prefix_tokens, negative_prefix_tokens, transformer_weights, request.controlnet_path.empty()))
+                || !configure_auto_low_vram(config_, request.width, request.height, prefix_tokens, negative_prefix_tokens, transformer_weights, true, request.controlnet_path.empty() ? 32 : 48))
                 return false;
         }
     }
@@ -616,7 +616,7 @@ bool QwenImageEditPipeline::generate(const EditRequest& request, EditTimings* ti
     if (!request.encode_only)
     {
         uint64_t transformer_weights = 0;
-        if (!get_transformer_weight_size(paths_, transformer_weights, request.controlnet_path, request.lora_path) || !configure_auto_low_vram(config_, request.width, request.height, prefix_tokens, negative_prefix_tokens, transformer_weights, request.controlnet_path.empty()))
+        if (!get_transformer_weight_size(paths_, transformer_weights, request.controlnet_path, request.lora_path) || !configure_auto_low_vram(config_, request.width, request.height, prefix_tokens, negative_prefix_tokens, transformer_weights, true, request.controlnet_path.empty() ? 32 : 48))
             return false;
     }
 
@@ -833,12 +833,17 @@ bool QwenImageEditPipeline::generate(const EditRequest& request, EditTimings* ti
             if (vae_encode_ok && !request.controlnet_path.empty())
                 vae_encode_ok = encode_control_context(encoder, request.control_image_path, request.width, request.height, control_context);
         }
-        if (!config_.keep_resident || (!request.encode_only && config_.use_kvcache_in_host_memory))
+        if (!config_.keep_resident
+            || (!request.encode_only && config_.use_kvcache_in_host_memory
+                && config_.gpu_memory_budget < (14ULL * 1024 * 1024 * 1024)))
             models().unload_vae_encoder();
     }
 
+    // Only evict resident vision/vae encoders on <=12GB cards (<14 GiB budget) when spilling KV to host;
+    // on >=16GB cards hybrid KV allocation reserves 1280 MiB margin for resident vision/vae encoders
+    // (~1.25 GB combined), avoiding 3-6s reload overhead per request without risking Vulkan OOM.
     if (!request.encode_only && config_.keep_resident && config_.use_kvcache_in_host_memory
-        && config_.gpu_memory_budget < (18ULL * 1024 * 1024 * 1024))
+        && config_.gpu_memory_budget < (14ULL * 1024 * 1024 * 1024))
     {
         models().unload_vision_encoder();
         models().unload_vae_encoder();
@@ -948,7 +953,8 @@ bool QwenImageEditPipeline::generate(const EditRequest& request, EditTimings* ti
            + "|" + request.lora_path + "|" + std::to_string(request.lora_scale)
            + "|" + (do_true_cfg ? "1" : "0")
            + "|" + (config_.use_weights_in_host_memory ? "1" : "0")
-           + "|" + (config_.use_kvcache_in_host_memory ? "1" : "0"))
+           + "|" + (config_.use_kvcache_in_host_memory ? "1" : "0")
+           + "|" + std::to_string(config_.kvcache_gpu_layers))
         : std::string();
     if (cached_prefill_ && (prefill_base_key.empty() || cached_prefill_->key.compare(0, prefill_base_key.size(), prefill_base_key) != 0))
     {
@@ -1081,24 +1087,33 @@ bool QwenImageEditPipeline::generate(const EditRequest& request, EditTimings* ti
         }
         denoise_ms = elapsed_ms(denoise_begin);
 
-        // Adaptively retain prefix KV cache across repeated requests based on live GPU memory budget:
-        // keep transformer weights + KV cache + 3.0 GiB headroom (VAE decoder + tiled workspace).
-        const uint64_t est_kv_bytes = (uint64_t)(prefix_tokens + negative_prefix_tokens) * (4096ULL * 4ULL) * 32ULL;
+        // Adaptively retain prefix KV cache across repeated requests based on live GPU + host memory budget:
+        // keep transformer weights + GPU KV layers + 3.0 GiB headroom (VAE decoder + tiled workspace),
+        // and cap retained host KV layers on <=32 GiB RAM hosts so OS page cache stays warm for text_encoder.
+        const uint64_t kv_per_layer = (uint64_t)(prefix_tokens + negative_prefix_tokens) * (4096ULL * 4ULL);
+        const uint64_t gpu_kv_layers = config_.use_kvcache_in_host_memory
+            ? static_cast<uint64_t>(std::max(0, std::min(32, config_.kvcache_gpu_layers)))
+            : 32ULL;
+        const uint64_t host_kv_layers = 32ULL - gpu_kv_layers;
+        const uint64_t est_gpu_kv_bytes = kv_per_layer * gpu_kv_layers;
+        const uint64_t est_host_kv_bytes = kv_per_layer * host_kv_layers;
         const uint64_t vae_headroom = 3072ULL * 1024 * 1024;
-        uint64_t max_cached_prefill_bytes = 0;
-        if (config_.use_kvcache_in_host_memory)
-        {
-            max_cached_prefill_bytes = 8192ULL * 1024 * 1024;
-        }
-        else
+        uint64_t max_gpu_cached_bytes = 0;
         {
             uint64_t tr_weights = 0;
             get_transformer_weight_size(paths_, tr_weights, request.controlnet_path, request.lora_path);
             const uint64_t reserved = tr_weights + vae_headroom;
             if (config_.gpu_memory_budget > reserved)
-                max_cached_prefill_bytes = config_.gpu_memory_budget - reserved;
+                max_gpu_cached_bytes = config_.gpu_memory_budget - reserved;
         }
-        if (transformer_ok && !prefill_cache_hit && !prefill_key.empty() && est_kv_bytes <= max_cached_prefill_bytes)
+        const uint64_t total_ram = get_system_memory_bytes();
+        const bool tight_host_ram = total_ram > 0 && total_ram <= (32ULL * 1024 * 1024 * 1024);
+        const uint64_t max_host_cached_bytes = tight_host_ram
+            ? (2048ULL * 1024 * 1024)
+            : (8192ULL * 1024 * 1024);
+        if (transformer_ok && !prefill_cache_hit && !prefill_key.empty()
+            && est_gpu_kv_bytes <= max_gpu_cached_bytes
+            && est_host_kv_bytes <= max_host_cached_bytes)
         {
             std::unique_ptr<CachedEditPrefill> entry(new CachedEditPrefill());
             entry->key = prefill_key;

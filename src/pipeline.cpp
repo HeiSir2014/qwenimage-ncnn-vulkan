@@ -247,7 +247,7 @@ bool QwenImagePipeline::generate(const GenerateRequest& request, GenerateTimings
         negative_prefix_tokens = do_true_cfg ? (text_config_.dynamic_sequence ? (int)negative_ids.size() - drop_system_tokens_ : text_tokens_) : 0;
     }
     uint64_t transformer_weights = 0;
-    if (!get_transformer_weight_size(paths_, transformer_weights, request.controlnet_path, request.lora_path) || !configure_auto_low_vram(config_, width, height, prefix_tokens, negative_prefix_tokens, transformer_weights, request.controlnet_path.empty()))
+    if (!get_transformer_weight_size(paths_, transformer_weights, request.controlnet_path, request.lora_path) || !configure_auto_low_vram(config_, width, height, prefix_tokens, negative_prefix_tokens, transformer_weights, true, request.controlnet_path.empty() ? 32 : 48))
         return false;
 
     const auto is_cancelled = [&]() -> bool {
