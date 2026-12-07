@@ -31,13 +31,26 @@ private:
 
     ncnn::Mat qdata_;
     ncnn::Mat scales_;
+    ncnn::Mat sub_scales_;
+    ncnn::Mat smooth_inv_s_;
 
 #if NCNN_VULKAN
     ncnn::VkMat qdata_vk_;
     ncnn::VkMat scales_vk_;
+    ncnn::VkMat sub_scales_vk_;
+    ncnn::VkMat smooth_inv_s_vk_;
+    ncnn::VkMat calib_max_vk_;
     ncnn::Pipeline* pipeline_;
     ncnn::Pipeline* pipeline_pack4_;
+    ncnn::Pipeline* pipeline_quant_act_;
+    ncnn::Pipeline* pipeline_quant_act_pack4_;
+    ncnn::Pipeline* pipeline_calib_;
+    ncnn::Pipeline* pipeline_calib_pack4_;
     bool use_coopmat_;
+    bool use_w8a8_int8_;
+    bool use_w4a8_int8_;
+    bool has_smooth_;
+    bool calib_enabled_;
 #endif
 };
 

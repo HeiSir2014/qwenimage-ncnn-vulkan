@@ -2,11 +2,15 @@
 
 #include "quant_gemm.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #if NCNN_VULKAN
@@ -21,6 +25,8 @@ namespace {
 constexpr int kQTypeQ8_0 = 1;
 constexpr int kQTypeQ4_1 = 3;
 constexpr int kQTypeQ2_1 = 4;
+constexpr int kQTypeQ4_SQ = 5; // SmoothQuant Q4_INT (4-bit symmetric [-7..7] * uint8 sub_scale[G=32] -> int8)
+constexpr int kQTypeQ8_SQ = 6; // SmoothQuant Q8_PC  (per-channel int8 + smooth_inv_s[K])
 
 inline float fp16_bits_to_f32(uint16_t h)
 {
@@ -1177,12 +1183,622 @@ void main()
 
 #endif // NCNN_VULKAN
 
+// Dynamic per-token INT8 activation quantizer (for W8A8-INT8 CoopMat).
+// Workgroup = (128, 1, 1): 1 workgroup per row (pack1) or per 4-row block (pack4).
+static const char* k_quant_act_i8_shader = R"GLSL(
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+#ifdef QUANT_GEMM_PACK4
+layout (binding = 0) readonly buffer bottom_blob { sfpvec4 bottom_blob_data[]; };
+#else
+layout (binding = 0) readonly buffer bottom_blob { sfp bottom_blob_data[]; };
+#endif
+layout (binding = 1) writeonly buffer act_i8 { uint act_i8_data[]; };
+layout (binding = 2) writeonly buffer act_scale { float act_scale_data[]; };
+#ifdef QUANT_ACT_SMOOTH
+layout (binding = 3) readonly buffer smooth_inv_s { float smooth_inv_s_data[]; };
+#endif
+
+layout (push_constant) uniform parameter
+{
+    int M;
+    int K;
+} p;
+
+#ifdef QUANT_GEMM_PACK4
+shared vec4 sg_max[4];
+#else
+shared float sg_max[4];
+#endif
+
+void main()
+{
+    const int tid = int(gl_LocalInvocationID.x);
+    const int sg_id = tid >> 5;
+    const int lane = tid & 31;
+    const int k_u32 = p.K >> 2;
+
+#ifdef QUANT_GEMM_PACK4
+    const int mb = int(gl_WorkGroupID.x);
+    if (mb >= (p.M >> 2))
+        return;
+
+    const int row_base = mb * p.K;
+    vec4 lmax = vec4(0.0);
+    for (int k = tid; k < p.K; k += 128)
+    {
+        vec4 v = vec4(buffer_ld4(bottom_blob_data, row_base + k));
+#ifdef QUANT_ACT_SMOOTH
+        v *= smooth_inv_s_data[k];
+#endif
+        lmax = max(lmax, abs(v));
+    }
+    lmax = subgroupMax(lmax);
+    if (lane == 0)
+        sg_max[sg_id] = lmax;
+    barrier();
+
+    const vec4 rmax = max(max(sg_max[0], sg_max[1]), max(sg_max[2], sg_max[3]));
+    const vec4 scale = rmax * (1.0 / 127.0);
+    const vec4 inv_scale = vec4(
+        rmax.x > 0.0 ? (127.0 / rmax.x) : 0.0,
+        rmax.y > 0.0 ? (127.0 / rmax.y) : 0.0,
+        rmax.z > 0.0 ? (127.0 / rmax.z) : 0.0,
+        rmax.w > 0.0 ? (127.0 / rmax.w) : 0.0
+    );
+
+    const int m0 = mb << 2;
+    if (tid == 0)
+    {
+        act_scale_data[m0 + 0] = scale.x;
+        act_scale_data[m0 + 1] = scale.y;
+        act_scale_data[m0 + 2] = scale.z;
+        act_scale_data[m0 + 3] = scale.w;
+    }
+
+    for (int u = tid; u < k_u32; u += 128)
+    {
+        const int k0 = u << 2;
+        vec4 v0 = vec4(buffer_ld4(bottom_blob_data, row_base + k0 + 0)) * inv_scale;
+        vec4 v1 = vec4(buffer_ld4(bottom_blob_data, row_base + k0 + 1)) * inv_scale;
+        vec4 v2 = vec4(buffer_ld4(bottom_blob_data, row_base + k0 + 2)) * inv_scale;
+        vec4 v3 = vec4(buffer_ld4(bottom_blob_data, row_base + k0 + 3)) * inv_scale;
+#ifdef QUANT_ACT_SMOOTH
+        v0 *= smooth_inv_s_data[k0 + 0];
+        v1 *= smooth_inv_s_data[k0 + 1];
+        v2 *= smooth_inv_s_data[k0 + 2];
+        v3 *= smooth_inv_s_data[k0 + 3];
+#endif
+
+        const ivec4 q0 = clamp(ivec4(round(v0)), ivec4(-127), ivec4(127));
+        const ivec4 q1 = clamp(ivec4(round(v1)), ivec4(-127), ivec4(127));
+        const ivec4 q2 = clamp(ivec4(round(v2)), ivec4(-127), ivec4(127));
+        const ivec4 q3 = clamp(ivec4(round(v3)), ivec4(-127), ivec4(127));
+
+        act_i8_data[(m0 + 0) * k_u32 + u] = (uint(q0.x) & 0xFFu) | ((uint(q1.x) & 0xFFu) << 8) | ((uint(q2.x) & 0xFFu) << 16) | ((uint(q3.x) & 0xFFu) << 24);
+        act_i8_data[(m0 + 1) * k_u32 + u] = (uint(q0.y) & 0xFFu) | ((uint(q1.y) & 0xFFu) << 8) | ((uint(q2.y) & 0xFFu) << 16) | ((uint(q3.y) & 0xFFu) << 24);
+        act_i8_data[(m0 + 2) * k_u32 + u] = (uint(q0.z) & 0xFFu) | ((uint(q1.z) & 0xFFu) << 8) | ((uint(q2.z) & 0xFFu) << 16) | ((uint(q3.z) & 0xFFu) << 24);
+        act_i8_data[(m0 + 3) * k_u32 + u] = (uint(q0.w) & 0xFFu) | ((uint(q1.w) & 0xFFu) << 8) | ((uint(q2.w) & 0xFFu) << 16) | ((uint(q3.w) & 0xFFu) << 24);
+    }
+#else
+    const int m = int(gl_WorkGroupID.x);
+    if (m >= p.M)
+        return;
+
+    const int row_base = m * p.K;
+    float lmax = 0.0;
+    for (int k = tid; k < p.K; k += 128)
+    {
+        float v = float(buffer_ld1(bottom_blob_data, row_base + k));
+#ifdef QUANT_ACT_SMOOTH
+        v *= smooth_inv_s_data[k];
+#endif
+        lmax = max(lmax, abs(v));
+    }
+    lmax = subgroupMax(lmax);
+    if (lane == 0)
+        sg_max[sg_id] = lmax;
+    barrier();
+
+    const float rmax = max(max(sg_max[0], sg_max[1]), max(sg_max[2], sg_max[3]));
+    const float scale = rmax * (1.0 / 127.0);
+    const float inv_scale = (rmax > 0.0) ? (127.0 / rmax) : 0.0;
+
+    if (tid == 0)
+        act_scale_data[m] = scale;
+
+    for (int u = tid; u < k_u32; u += 128)
+    {
+        const int k0 = u << 2;
+        float v0 = float(buffer_ld1(bottom_blob_data, row_base + k0 + 0)) * inv_scale;
+        float v1 = float(buffer_ld1(bottom_blob_data, row_base + k0 + 1)) * inv_scale;
+        float v2 = float(buffer_ld1(bottom_blob_data, row_base + k0 + 2)) * inv_scale;
+        float v3 = float(buffer_ld1(bottom_blob_data, row_base + k0 + 3)) * inv_scale;
+#ifdef QUANT_ACT_SMOOTH
+        v0 *= smooth_inv_s_data[k0 + 0];
+        v1 *= smooth_inv_s_data[k0 + 1];
+        v2 *= smooth_inv_s_data[k0 + 2];
+        v3 *= smooth_inv_s_data[k0 + 3];
+#endif
+        const int q0 = clamp(int(round(v0)), -127, 127);
+        const int q1 = clamp(int(round(v1)), -127, 127);
+        const int q2 = clamp(int(round(v2)), -127, 127);
+        const int q3 = clamp(int(round(v3)), -127, 127);
+        act_i8_data[m * k_u32 + u] = (uint(q0) & 0xFFu) | ((uint(q1) & 0xFFu) << 8) | ((uint(q2) & 0xFFu) << 16) | ((uint(q3) & 0xFFu) << 24);
+    }
+#endif
+}
+)GLSL";
+
+// GPU per-channel activation max-abs collector for SmoothQuant calibration (QWEN_CALIB_OUT).
+static const char* k_calib_act_max_shader = R"GLSL(
+#version 450
+
+#ifdef QUANT_GEMM_PACK4
+layout (binding = 0) readonly buffer bottom_blob { sfpvec4 bottom_blob_data[]; };
+#else
+layout (binding = 0) readonly buffer bottom_blob { sfp bottom_blob_data[]; };
+#endif
+layout (binding = 1) buffer calib_max { float calib_max_data[]; };
+
+layout (push_constant) uniform parameter
+{
+    int M;
+    int K;
+} p;
+
+void main()
+{
+    const int k = int(gl_GlobalInvocationID.x);
+    if (k >= p.K)
+        return;
+
+    float cur = calib_max_data[k];
+#ifdef QUANT_GEMM_PACK4
+    const int M4 = p.M >> 2;
+    for (int mb = 0; mb < M4; mb++)
+    {
+        vec4 v = abs(vec4(buffer_ld4(bottom_blob_data, mb * p.K + k)));
+        cur = max(cur, max(max(v.x, v.y), max(v.z, v.w)));
+    }
+#else
+    for (int m = 0; m < p.M; m++)
+    {
+        cur = max(cur, abs(float(buffer_ld1(bottom_blob_data, m * p.K + k))));
+    }
+#endif
+    calib_max_data[k] = cur;
+}
+)GLSL";
+
+// W4A8-INT8 Cooperative Matrix GEMM (kQTypeQ4_SQ = 5):
+// Symmetric 4-bit weights (q4 in [-7..7] stored as nibble=q4+8) * uint8 sub_scale[group=32] -> int8,
+// multiplied via 16x16x32 INT8 -> INT32 Tensor Core (ZERO float ops in K loop!).
+static const char* k_quant_gemm_w4a8_coopmat_shader = R"GLSL(
+#version 450
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+
+layout (binding = 0) readonly buffer act_i8 { uvec4 act_i8_data[]; };
+layout (binding = 1) readonly buffer act_scale { float act_scale_data[]; };
+#ifdef QUANT_GEMM_PACK4
+layout (binding = 2) writeonly buffer top_blob { sfpvec4 top_blob_data[]; };
+#else
+layout (binding = 2) writeonly buffer top_blob { sfp top_blob_data[]; };
+#endif
+layout (binding = 3) readonly buffer qdata { uvec4 qdata_data[]; };
+layout (binding = 4) readonly buffer w_scale { float w_scale_data[]; };
+layout (binding = 5) readonly buffer sub_scales { uint sub_scales_data[]; };
+
+layout (push_constant) uniform parameter
+{
+    int M;
+    int N;
+    int K;
+} p;
+
+shared uint A_tile[64 * 20];
+shared uint B_tile[128 * 20];
+shared int C_scratch[4 * 256];
+
+void unpack_q4_to_i8x8(uint word, int ss, out uint lo, out uint hi)
+{
+    int v0 = (int(word & 0xFu) - 8) * ss;
+    int v1 = (int((word >> 4) & 0xFu) - 8) * ss;
+    int v2 = (int((word >> 8) & 0xFu) - 8) * ss;
+    int v3 = (int((word >> 12) & 0xFu) - 8) * ss;
+    int v4 = (int((word >> 16) & 0xFu) - 8) * ss;
+    int v5 = (int((word >> 20) & 0xFu) - 8) * ss;
+    int v6 = (int((word >> 24) & 0xFu) - 8) * ss;
+    int v7 = (int((word >> 28) & 0xFu) - 8) * ss;
+    lo = (uint(v0) & 0xFFu) | ((uint(v1) & 0xFFu) << 8) | ((uint(v2) & 0xFFu) << 16) | ((uint(v3) & 0xFFu) << 24);
+    hi = (uint(v4) & 0xFFu) | ((uint(v5) & 0xFFu) << 8) | ((uint(v6) & 0xFFu) << 16) | ((uint(v7) & 0xFFu) << 24);
+}
+
+void main()
+{
+    const int tid = int(gl_LocalInvocationID.x);
+    const int sg_id = tid >> 5;
+    const int lane = tid & 31;
+    const int sg_m = sg_id >> 1;
+    const int sg_n = sg_id & 1;
+
+    const int block_n = int(gl_WorkGroupID.x) * 128;
+    const int block_m = int(gl_WorkGroupID.y) * 64;
+
+    coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc00 = coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+    coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc01 = coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+    coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc02 = coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+    coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc03 = coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+    coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc10 = coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+    coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc11 = coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+    coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc12 = coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+    coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc13 = coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+
+    const int k_v4_stride = p.K >> 4;
+    const int groups_per_row = p.K >> 5;
+
+    for (int k_base = 0; k_base < p.K; k_base += 64)
+    {
+        const int k_v4_base = k_base >> 4;
+        const int g_base = k_base >> 5;
+
+        for (int i = 0; i < 2; i++)
+        {
+            const int idx = tid + i * 128;
+            const int row = idx >> 2;
+            const int vcol = idx & 3;
+            const int gm = block_m + row;
+            const int dst = row * 20 + (vcol << 2);
+            const uvec4 v = (gm < p.M) ? act_i8_data[gm * k_v4_stride + k_v4_base + vcol] : uvec4(0u);
+            A_tile[dst + 0] = v.x;
+            A_tile[dst + 1] = v.y;
+            A_tile[dst + 2] = v.z;
+            A_tile[dst + 3] = v.w;
+        }
+
+        // 128 rows x 2 groups of 32 weights = 256 groups -> 2 iterations per 128 threads
+        for (int i = 0; i < 2; i++)
+        {
+            const int idx = tid + i * 128;
+            const int row = idx >> 1;
+            const int gloc = idx & 1;
+            const int gn = block_n + row;
+            const int dst = row * 20 + (gloc << 3);
+            if (gn < p.N)
+            {
+                const int g_idx = gn * groups_per_row + g_base + gloc;
+                const uvec4 qv = qdata_data[g_idx];
+                const int ss = int((sub_scales_data[g_idx >> 2] >> ((g_idx & 3) * 8)) & 0xFFu);
+                uint lo0, hi0, lo1, hi1, lo2, hi2, lo3, hi3;
+                unpack_q4_to_i8x8(qv.x, ss, lo0, hi0);
+                unpack_q4_to_i8x8(qv.y, ss, lo1, hi1);
+                unpack_q4_to_i8x8(qv.z, ss, lo2, hi2);
+                unpack_q4_to_i8x8(qv.w, ss, lo3, hi3);
+                B_tile[dst + 0] = lo0;
+                B_tile[dst + 1] = hi0;
+                B_tile[dst + 2] = lo1;
+                B_tile[dst + 3] = hi1;
+                B_tile[dst + 4] = lo2;
+                B_tile[dst + 5] = hi2;
+                B_tile[dst + 6] = lo3;
+                B_tile[dst + 7] = hi3;
+            }
+            else
+            {
+                B_tile[dst + 0] = 0u;
+                B_tile[dst + 1] = 0u;
+                B_tile[dst + 2] = 0u;
+                B_tile[dst + 3] = 0u;
+                B_tile[dst + 4] = 0u;
+                B_tile[dst + 5] = 0u;
+                B_tile[dst + 6] = 0u;
+                B_tile[dst + 7] = 0u;
+            }
+        }
+
+        barrier();
+
+        for (int ks = 0; ks < 2; ks++)
+        {
+            const int k_off = ks * 8;
+            coopmat<int8_t, gl_ScopeSubgroup, 16, 32, gl_MatrixUseA> a0;
+            coopmat<int8_t, gl_ScopeSubgroup, 16, 32, gl_MatrixUseA> a1;
+            coopmat<int8_t, gl_ScopeSubgroup, 32, 16, gl_MatrixUseB> b0;
+            coopmat<int8_t, gl_ScopeSubgroup, 32, 16, gl_MatrixUseB> b1;
+            coopmat<int8_t, gl_ScopeSubgroup, 32, 16, gl_MatrixUseB> b2;
+            coopmat<int8_t, gl_ScopeSubgroup, 32, 16, gl_MatrixUseB> b3;
+
+            coopMatLoad(a0, A_tile, (sg_m * 32 + 0)  * 20 + k_off, 20, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(a1, A_tile, (sg_m * 32 + 16) * 20 + k_off, 20, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b0, B_tile, (sg_n * 64 + 0)  * 20 + k_off, 20, gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(b1, B_tile, (sg_n * 64 + 16) * 20 + k_off, 20, gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(b2, B_tile, (sg_n * 64 + 32) * 20 + k_off, 20, gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(b3, B_tile, (sg_n * 64 + 48) * 20 + k_off, 20, gl_CooperativeMatrixLayoutColumnMajor);
+
+            acc00 = coopMatMulAdd(a0, b0, acc00);
+            acc01 = coopMatMulAdd(a0, b1, acc01);
+            acc02 = coopMatMulAdd(a0, b2, acc02);
+            acc03 = coopMatMulAdd(a0, b3, acc03);
+            acc10 = coopMatMulAdd(a1, b0, acc10);
+            acc11 = coopMatMulAdd(a1, b1, acc11);
+            acc12 = coopMatMulAdd(a1, b2, acc12);
+            acc13 = coopMatMulAdd(a1, b3, acc13);
+        }
+
+        barrier();
+    }
+
+    const int sg_base = sg_id * 256;
+    const int base_m = block_m + sg_m * 32;
+    const int base_n = block_n + sg_n * 64;
+
+#ifdef QUANT_GEMM_PACK4
+    const int M4 = p.M >> 2;
+    #define STORE_TILE_W4(ACC, MOFF, NOFF) \
+        coopMatStore(ACC, C_scratch, sg_base, 16, gl_CooperativeMatrixLayoutRowMajor); \
+        controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease); \
+        for (int e = 0; e < 2; e++) { \
+            const int li = lane + e * 32; \
+            const int rb = li >> 4; \
+            const int col = li & 15; \
+            const int gmb = ((base_m + (MOFF)) >> 2) + rb; \
+            const int gn = base_n + (NOFF) + col; \
+            if (gmb < M4 && gn < p.N) { \
+                const int c_off = sg_base + (rb << 6) + col; \
+                const int gm0 = gmb << 2; \
+                const float sw = w_scale_data[gn]; \
+                const float v0 = float(C_scratch[c_off])      * act_scale_data[gm0 + 0] * sw; \
+                const float v1 = float(C_scratch[c_off + 16]) * act_scale_data[gm0 + 1] * sw; \
+                const float v2 = float(C_scratch[c_off + 32]) * act_scale_data[gm0 + 2] * sw; \
+                const float v3 = float(C_scratch[c_off + 48]) * act_scale_data[gm0 + 3] * sw; \
+                buffer_st4(top_blob_data, gmb * p.N + gn, afpvec4(v0, v1, v2, v3)); \
+            } \
+        } \
+        controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+#else
+    #define STORE_TILE_W4(ACC, MOFF, NOFF) \
+        coopMatStore(ACC, C_scratch, sg_base, 16, gl_CooperativeMatrixLayoutRowMajor); \
+        controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease); \
+        for (int e = 0; e < 8; e++) { \
+            const int li = lane + e * 32; \
+            const int gm = base_m + (MOFF) + (li >> 4); \
+            const int gn = base_n + (NOFF) + (li & 15); \
+            if (gm < p.M && gn < p.N) { \
+                const float val = float(C_scratch[sg_base + li]) * act_scale_data[gm] * w_scale_data[gn]; \
+                buffer_st1(top_blob_data, gm * p.N + gn, afp(val)); \
+            } \
+        } \
+        controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+#endif
+
+    STORE_TILE_W4(acc00, 0,  0)
+    STORE_TILE_W4(acc01, 0,  16)
+    STORE_TILE_W4(acc02, 0,  32)
+    STORE_TILE_W4(acc03, 0,  48)
+    STORE_TILE_W4(acc10, 16, 0)
+    STORE_TILE_W4(acc11, 16, 16)
+    STORE_TILE_W4(acc12, 16, 32)
+    STORE_TILE_W4(acc13, 16, 48)
+    #undef STORE_TILE_W4
+}
+)GLSL";
+
+// W8A8-INT8 Cooperative Matrix GEMM: int8 x int8 -> int32 (16x16x32 Tensor Core),
+// tile 64x128x64, per-token activation scale x per-channel weight scale in epilogue.
+static const char* k_quant_gemm_w8a8_coopmat_shader = R"GLSL(
+#version 450
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+
+layout (binding = 0) readonly buffer act_i8 { uvec4 act_i8_data[]; };
+layout (binding = 1) readonly buffer act_scale { float act_scale_data[]; };
+#ifdef QUANT_GEMM_PACK4
+layout (binding = 2) writeonly buffer top_blob { sfpvec4 top_blob_data[]; };
+#else
+layout (binding = 2) writeonly buffer top_blob { sfp top_blob_data[]; };
+#endif
+layout (binding = 3) readonly buffer qdata { uvec4 qdata_data[]; };
+layout (binding = 4) readonly buffer w_scale { float w_scale_data[]; };
+
+layout (push_constant) uniform parameter
+{
+    int M;
+    int N;
+    int K;
+} p;
+
+// 64 rows x 20 uints (80 bytes, 64 active + 16 pad) = 5,120 B
+// 128 rows x 20 uints (80 bytes, 64 active + 16 pad) = 10,240 B
+// C_scratch: 4 subgroups x 256 int32 = 4,096 B -> total 19,456 B
+shared uint A_tile[64 * 20];
+shared uint B_tile[128 * 20];
+shared int C_scratch[4 * 256];
+
+void main()
+{
+    const int tid = int(gl_LocalInvocationID.x);
+    const int sg_id = tid >> 5;
+    const int lane = tid & 31;
+    const int sg_m = sg_id >> 1; // 0..1 (2 rows of 32 = 64)
+    const int sg_n = sg_id & 1;  // 0..1 (2 cols of 64 = 128)
+
+    const int block_n = int(gl_WorkGroupID.x) * 128;
+    const int block_m = int(gl_WorkGroupID.y) * 64;
+
+    coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc00 = coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+    coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc01 = coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+    coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc02 = coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+    coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc03 = coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+    coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc10 = coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+    coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc11 = coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+    coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc12 = coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+    coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc13 = coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+
+    const int k_v4_stride = p.K >> 4;
+
+    for (int k_base = 0; k_base < p.K; k_base += 64)
+    {
+        const int k_v4_base = k_base >> 4;
+
+        for (int i = 0; i < 2; i++)
+        {
+            const int idx = tid + i * 128;
+            const int row = idx >> 2;
+            const int vcol = idx & 3;
+            const int gm = block_m + row;
+            const int dst = row * 20 + (vcol << 2);
+            const uvec4 v = (gm < p.M) ? act_i8_data[gm * k_v4_stride + k_v4_base + vcol] : uvec4(0u);
+            A_tile[dst + 0] = v.x;
+            A_tile[dst + 1] = v.y;
+            A_tile[dst + 2] = v.z;
+            A_tile[dst + 3] = v.w;
+        }
+
+        for (int i = 0; i < 4; i++)
+        {
+            const int idx = tid + i * 128;
+            const int row = idx >> 2;
+            const int vcol = idx & 3;
+            const int gn = block_n + row;
+            const int dst = row * 20 + (vcol << 2);
+            const uvec4 v = (gn < p.N) ? qdata_data[gn * k_v4_stride + k_v4_base + vcol] : uvec4(0u);
+            B_tile[dst + 0] = v.x;
+            B_tile[dst + 1] = v.y;
+            B_tile[dst + 2] = v.z;
+            B_tile[dst + 3] = v.w;
+        }
+
+        barrier();
+
+        for (int ks = 0; ks < 2; ks++)
+        {
+            const int k_off = ks * 8;
+            coopmat<int8_t, gl_ScopeSubgroup, 16, 32, gl_MatrixUseA> a0;
+            coopmat<int8_t, gl_ScopeSubgroup, 16, 32, gl_MatrixUseA> a1;
+            coopmat<int8_t, gl_ScopeSubgroup, 32, 16, gl_MatrixUseB> b0;
+            coopmat<int8_t, gl_ScopeSubgroup, 32, 16, gl_MatrixUseB> b1;
+            coopmat<int8_t, gl_ScopeSubgroup, 32, 16, gl_MatrixUseB> b2;
+            coopmat<int8_t, gl_ScopeSubgroup, 32, 16, gl_MatrixUseB> b3;
+
+            coopMatLoad(a0, A_tile, (sg_m * 32 + 0)  * 20 + k_off, 20, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(a1, A_tile, (sg_m * 32 + 16) * 20 + k_off, 20, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b0, B_tile, (sg_n * 64 + 0)  * 20 + k_off, 20, gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(b1, B_tile, (sg_n * 64 + 16) * 20 + k_off, 20, gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(b2, B_tile, (sg_n * 64 + 32) * 20 + k_off, 20, gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(b3, B_tile, (sg_n * 64 + 48) * 20 + k_off, 20, gl_CooperativeMatrixLayoutColumnMajor);
+
+            acc00 = coopMatMulAdd(a0, b0, acc00);
+            acc01 = coopMatMulAdd(a0, b1, acc01);
+            acc02 = coopMatMulAdd(a0, b2, acc02);
+            acc03 = coopMatMulAdd(a0, b3, acc03);
+            acc10 = coopMatMulAdd(a1, b0, acc10);
+            acc11 = coopMatMulAdd(a1, b1, acc11);
+            acc12 = coopMatMulAdd(a1, b2, acc12);
+            acc13 = coopMatMulAdd(a1, b3, acc13);
+        }
+
+        barrier();
+    }
+
+    const int sg_base = sg_id * 256;
+    const int base_m = block_m + sg_m * 32;
+    const int base_n = block_n + sg_n * 64;
+
+#ifdef QUANT_GEMM_PACK4
+    const int M4 = p.M >> 2;
+    #define STORE_TILE_I8(ACC, MOFF, NOFF) \
+        coopMatStore(ACC, C_scratch, sg_base, 16, gl_CooperativeMatrixLayoutRowMajor); \
+        controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease); \
+        for (int e = 0; e < 2; e++) { \
+            const int li = lane + e * 32; \
+            const int rb = li >> 4; \
+            const int col = li & 15; \
+            const int gmb = ((base_m + (MOFF)) >> 2) + rb; \
+            const int gn = base_n + (NOFF) + col; \
+            if (gmb < M4 && gn < p.N) { \
+                const int c_off = sg_base + (rb << 6) + col; \
+                const int gm0 = gmb << 2; \
+                const float sw = w_scale_data[gn]; \
+                const float v0 = float(C_scratch[c_off])      * act_scale_data[gm0 + 0] * sw; \
+                const float v1 = float(C_scratch[c_off + 16]) * act_scale_data[gm0 + 1] * sw; \
+                const float v2 = float(C_scratch[c_off + 32]) * act_scale_data[gm0 + 2] * sw; \
+                const float v3 = float(C_scratch[c_off + 48]) * act_scale_data[gm0 + 3] * sw; \
+                buffer_st4(top_blob_data, gmb * p.N + gn, afpvec4(v0, v1, v2, v3)); \
+            } \
+        } \
+        controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+#else
+    #define STORE_TILE_I8(ACC, MOFF, NOFF) \
+        coopMatStore(ACC, C_scratch, sg_base, 16, gl_CooperativeMatrixLayoutRowMajor); \
+        controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease); \
+        for (int e = 0; e < 8; e++) { \
+            const int li = lane + e * 32; \
+            const int gm = base_m + (MOFF) + (li >> 4); \
+            const int gn = base_n + (NOFF) + (li & 15); \
+            if (gm < p.M && gn < p.N) { \
+                const float val = float(C_scratch[sg_base + li]) * act_scale_data[gm] * w_scale_data[gn]; \
+                buffer_st1(top_blob_data, gm * p.N + gn, afp(val)); \
+            } \
+        } \
+        controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+#endif
+
+    STORE_TILE_I8(acc00, 0,  0)
+    STORE_TILE_I8(acc01, 0,  16)
+    STORE_TILE_I8(acc02, 0,  32)
+    STORE_TILE_I8(acc03, 0,  48)
+    STORE_TILE_I8(acc10, 16, 0)
+    STORE_TILE_I8(acc11, 16, 16)
+    STORE_TILE_I8(acc12, 16, 32)
+    STORE_TILE_I8(acc13, 16, 48)
+    #undef STORE_TILE_I8
+}
+)GLSL";
+
+static bool env_w8a8_int8_enabled()
+{
+    const char* v = std::getenv("QWEN_W8A8_INT8");
+    return v && (v[0] == '1' || v[0] == 'y' || v[0] == 'Y' || v[0] == 't' || v[0] == 'T');
+}
+
+static const char* env_calib_out_path()
+{
+    const char* v = std::getenv("QWEN_CALIB_OUT");
+    return (v && v[0] != '\0') ? v : nullptr;
+}
+
+static void append_calib_record(const char* path, const std::string& layer_name, int K, const float* data)
+{
+    static std::mutex s_mu;
+    static bool s_truncated = false;
+    std::lock_guard<std::mutex> lk(s_mu);
+    FILE* fp = std::fopen(path, s_truncated ? "ab" : "wb");
+    if (!fp)
+        return;
+    s_truncated = true;
+    const uint32_t nlen = (uint32_t)layer_name.size();
+    const uint32_t k_u32 = (uint32_t)K;
+    std::fwrite(&nlen, 4, 1, fp);
+    std::fwrite(layer_name.data(), 1, nlen, fp);
+    std::fwrite(&k_u32, 4, 1, fp);
+    std::fwrite(data, 4, (size_t)K, fp);
+    std::fclose(fp);
+}
+
 } // namespace
 
 QuantGemm::QuantGemm()
     : qtype_(0), N_(0), K_(0), group_size_(32)
 #if NCNN_VULKAN
-    , pipeline_(nullptr), pipeline_pack4_(nullptr), use_coopmat_(false)
+    , pipeline_(nullptr), pipeline_pack4_(nullptr)
+    , pipeline_quant_act_(nullptr), pipeline_quant_act_pack4_(nullptr)
+    , pipeline_calib_(nullptr), pipeline_calib_pack4_(nullptr)
+    , use_coopmat_(false), use_w8a8_int8_(false), use_w4a8_int8_(false)
+    , has_smooth_(false), calib_enabled_(false)
 #endif
 {
     one_blob_only = true;
@@ -1204,7 +1820,8 @@ int QuantGemm::load_param(const ncnn::ParamDict& pd)
     K_ = pd.get(2, 0);
     group_size_ = pd.get(3, 32);
 
-    if ((qtype_ != kQTypeQ8_0 && qtype_ != kQTypeQ4_1 && qtype_ != kQTypeQ2_1)
+    if ((qtype_ != kQTypeQ8_0 && qtype_ != kQTypeQ4_1 && qtype_ != kQTypeQ2_1
+         && qtype_ != kQTypeQ4_SQ && qtype_ != kQTypeQ8_SQ)
         || N_ <= 0 || K_ <= 0 || group_size_ != 32
         || (N_ % 2) != 0 || (K_ % 32) != 0)
     {
@@ -1231,6 +1848,30 @@ int QuantGemm::load_model(const ncnn::ModelBin& mb)
     {
         qdata_ = mb.load(N_ * (K_ / 16), 1);
         scales_ = mb.load(N_ * groups_per_row, 1);
+    }
+    else if (qtype_ == kQTypeQ4_SQ)
+    {
+        // qdata: [N, K/2] nibbles = N*(K/8) u32
+        // sub_scales: [N, K/32] uint8 = (N*groups_per_row)/4 u32
+        // scales: [N] float32 = N u32
+        // smooth_inv_s: [K] float32 = K u32
+        qdata_ = mb.load(N_ * (K_ / 8), 1);
+        sub_scales_ = mb.load((N_ * groups_per_row) / 4, 1);
+        scales_ = mb.load(N_, 1);
+        smooth_inv_s_ = mb.load(K_, 1);
+        if (sub_scales_.empty() || smooth_inv_s_.empty())
+            return -100;
+    }
+    else if (qtype_ == kQTypeQ8_SQ)
+    {
+        // qdata: [N, K] int8 = N*(K/4) u32
+        // scales: [N] float32 = N u32
+        // smooth_inv_s: [K] float32 = K u32
+        qdata_ = mb.load(N_ * (K_ / 4), 1);
+        scales_ = mb.load(N_, 1);
+        smooth_inv_s_ = mb.load(K_, 1);
+        if (smooth_inv_s_.empty())
+            return -100;
     }
     else
     {
@@ -1371,6 +2012,18 @@ int QuantGemm::create_pipeline(const ncnn::Option& opt)
     pipeline_ = nullptr;
     delete pipeline_pack4_;
     pipeline_pack4_ = nullptr;
+    delete pipeline_quant_act_;
+    pipeline_quant_act_ = nullptr;
+    delete pipeline_quant_act_pack4_;
+    pipeline_quant_act_pack4_ = nullptr;
+    delete pipeline_calib_;
+    pipeline_calib_ = nullptr;
+    delete pipeline_calib_pack4_;
+    pipeline_calib_pack4_ = nullptr;
+    use_w8a8_int8_ = false;
+    use_w4a8_int8_ = false;
+    has_smooth_ = (qtype_ == kQTypeQ4_SQ || qtype_ == kQTypeQ8_SQ);
+    calib_enabled_ = (env_calib_out_path() != nullptr);
 
     // 64x128x32 coopmat tile uses (64*40 + 128*40)*2 + 1024*4 = 19,456 bytes shared memory
     constexpr uint32_t kRequiredCoopMatSmem = 19456;
@@ -1383,32 +2036,24 @@ int QuantGemm::create_pipeline(const ncnn::Option& opt)
                    && vkdev->info.max_shared_memory_size() >= kRequiredCoopMatSmem
                    && vkdev->info.subgroup_size() == 32;
 
-    auto pick_shader = [&](bool coop) -> const char* {
-        if (qtype_ == kQTypeQ8_0)
-            return coop ? k_quant_gemm_q8_coopmat_shader : k_quant_gemm_q8_shader;
-        if (qtype_ == kQTypeQ4_1)
-            return coop ? k_quant_gemm_q4_1_coopmat_shader : k_quant_gemm_q4_1_shader;
-        return coop ? k_quant_gemm_q2_1_coopmat_shader : k_quant_gemm_q2_1_shader;
-    };
-
-    auto build_one = [&](bool coop, bool pack4, ncnn::Pipeline*& out_pipe) -> int {
-        std::string shader_src(pick_shader(coop));
-        if (pack4)
+    auto build_shader = [&](const char* src, bool pack4, bool smooth, int lx, int ly, ncnn::Pipeline*& out_pipe) -> int {
+        std::string shader_src(src);
+        std::string defs;
+        if (pack4) defs += "#define QUANT_GEMM_PACK4 1\n";
+        if (smooth) defs += "#define QUANT_ACT_SMOOTH 1\n";
+        if (!defs.empty())
         {
             const auto pos = shader_src.find("#version 450\n");
             if (pos == std::string::npos)
                 return -1;
-            shader_src.insert(pos + std::strlen("#version 450\n"), "#define QUANT_GEMM_PACK4 1\n");
+            shader_src.insert(pos + std::strlen("#version 450\n"), defs);
         }
         std::vector<uint32_t> spirv;
         int ret = ncnn::compile_spirv_module(shader_src.c_str(), opt, spirv);
         if (ret != 0)
             return ret;
         ncnn::Pipeline* pipe = new ncnn::Pipeline(vkdev);
-        if (coop)
-            pipe->set_local_size_xyz(128, 1, 1);
-        else
-            pipe->set_local_size_xyz(16, 16, 1);
+        pipe->set_local_size_xyz(lx, ly, 1);
         ret = pipe->create(
             spirv.data(), spirv.size() * sizeof(uint32_t),
             std::vector<ncnn::vk_specialization_type>());
@@ -1421,13 +2066,94 @@ int QuantGemm::create_pipeline(const ncnn::Option& opt)
         return 0;
     };
 
+    if (calib_enabled_)
+    {
+        if (build_shader(k_calib_act_max_shader, false, false, 128, 1, pipeline_calib_) != 0
+            || (opt.use_packing_layout && build_shader(k_calib_act_max_shader, true, false, 128, 1, pipeline_calib_pack4_) != 0))
+        {
+            fprintf(stderr, "[QuantGemm] Failed to build calibration pipeline\n");
+            calib_enabled_ = false;
+        }
+    }
+
+    // INT8 16x16x32 -> INT32 Cooperative Matrix path:
+    // - Always active for kQTypeQ4_SQ (W4A8-INT8) and kQTypeQ8_SQ (W8A8-INT8 SmoothQuant)
+    // - Opt-in via QWEN_W8A8_INT8=1 for legacy kQTypeQ8_0
+    const bool want_int8_cm = (qtype_ == kQTypeQ4_SQ || qtype_ == kQTypeQ8_SQ)
+                              || (env_w8a8_int8_enabled() && qtype_ == kQTypeQ8_0);
+    if (want_int8_cm && (K_ % 64) == 0
+        && opt.use_cooperative_matrix
+        && vkdev->info.support_VK_KHR_cooperative_matrix()
+        && vkdev->info.support_int8_cooperative_matrix()
+        && vkdev->info.support_int8_storage()
+        && vkdev->info.support_int8_arithmetic()
+        && (vkdev->info.support_subgroup_ops() & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT)
+        && vkdev->info.max_shared_memory_size() >= kRequiredCoopMatSmem
+        && vkdev->info.subgroup_size() == 32)
+    {
+        int cm_M = 0, cm_N = 0, cm_K = 0, cm_sg = 0;
+        vkdev->info.get_optimal_cooperative_matrix_mnk(
+            64, 128, 32,
+            VK_COMPONENT_TYPE_SINT8_KHR, VK_COMPONENT_TYPE_SINT32_KHR,
+            VK_SCOPE_SUBGROUP_KHR, cm_M, cm_N, cm_K, cm_sg);
+        if (cm_M == 16 && cm_N == 16 && cm_K == 32)
+        {
+            const bool is_w4 = (qtype_ == kQTypeQ4_SQ);
+            const char* gemm_src = is_w4 ? k_quant_gemm_w4a8_coopmat_shader : k_quant_gemm_w8a8_coopmat_shader;
+            int ret = build_shader(k_quant_act_i8_shader, false, has_smooth_, 128, 1, pipeline_quant_act_);
+            if (ret == 0)
+                ret = build_shader(gemm_src, false, false, 128, 1, pipeline_);
+            if (ret == 0 && opt.use_packing_layout)
+            {
+                ret = build_shader(k_quant_act_i8_shader, true, has_smooth_, 128, 1, pipeline_quant_act_pack4_);
+                if (ret == 0)
+                    ret = build_shader(gemm_src, true, false, 128, 1, pipeline_pack4_);
+            }
+            if (ret == 0)
+            {
+                use_coopmat_ = true;
+                use_w4a8_int8_ = is_w4;
+                use_w8a8_int8_ = !is_w4;
+                static bool logged_w4 = false;
+                static bool logged_w8 = false;
+                if (is_w4 && !logged_w4)
+                {
+                    logged_w4 = true;
+                    fprintf(stderr, "[QuantGemm] W4A8-INT8 SmoothQuant 16x16x32 CoopMat ACTIVE (4.26 bpw)\n");
+                }
+                else if (!is_w4 && !logged_w8)
+                {
+                    logged_w8 = true;
+                    fprintf(stderr, "[QuantGemm] W8A8-INT8 16x16x32 CoopMat ACTIVE (%s)\n",
+                            has_smooth_ ? "SmoothQuant Q8_SQ" : "per-token x per-channel");
+                }
+                return 0;
+            }
+            fprintf(stderr, "[QuantGemm] INT8 CoopMat pipeline failed (qtype=%d, ret=%d)\n", qtype_, ret);
+            delete pipeline_; pipeline_ = nullptr;
+            delete pipeline_pack4_; pipeline_pack4_ = nullptr;
+            delete pipeline_quant_act_; pipeline_quant_act_ = nullptr;
+            delete pipeline_quant_act_pack4_; pipeline_quant_act_pack4_ = nullptr;
+        }
+    }
+
+    auto pick_shader = [&](bool coop) -> const char* {
+        if (qtype_ == kQTypeQ8_0)
+            return coop ? k_quant_gemm_q8_coopmat_shader : k_quant_gemm_q8_shader;
+        if (qtype_ == kQTypeQ4_1)
+            return coop ? k_quant_gemm_q4_1_coopmat_shader : k_quant_gemm_q4_1_shader;
+        return coop ? k_quant_gemm_q2_1_coopmat_shader : k_quant_gemm_q2_1_shader;
+    };
+
     auto try_build = [&](bool coop) -> int {
-        int ret = build_one(coop, false, pipeline_);
+        const int lx = coop ? 128 : 16;
+        const int ly = coop ? 1 : 16;
+        int ret = build_shader(pick_shader(coop), false, false, lx, ly, pipeline_);
         if (ret != 0)
             return ret;
         if (opt.use_packing_layout)
         {
-            ret = build_one(coop, true, pipeline_pack4_);
+            ret = build_shader(pick_shader(coop), true, false, lx, ly, pipeline_pack4_);
             if (ret != 0)
             {
                 delete pipeline_;
@@ -1453,14 +2179,46 @@ int QuantGemm::create_pipeline(const ncnn::Option& opt)
     return 0;
 }
 
-int QuantGemm::destroy_pipeline(const ncnn::Option&)
+int QuantGemm::destroy_pipeline(const ncnn::Option& opt)
 {
+    if (calib_enabled_ && !calib_max_vk_.empty() && vkdev)
+    {
+        const char* path = env_calib_out_path();
+        if (path)
+        {
+            ncnn::Option dl_opt = opt;
+            dl_opt.use_bf16_storage = false;
+            dl_opt.use_bf16_packed = false;
+            dl_opt.use_fp16_storage = false;
+            dl_opt.use_fp16_packed = false;
+            dl_opt.use_packing_layout = false;
+            ncnn::Mat host_max;
+            ncnn::VkCompute cmd(vkdev);
+            cmd.record_download(calib_max_vk_, host_max, dl_opt);
+            cmd.submit_and_wait();
+            if (!host_max.empty() && host_max.w == K_)
+            {
+                append_calib_record(path, name, K_, reinterpret_cast<const float*>(host_max.data));
+            }
+        }
+    }
     delete pipeline_;
     pipeline_ = nullptr;
     delete pipeline_pack4_;
     pipeline_pack4_ = nullptr;
+    delete pipeline_quant_act_;
+    pipeline_quant_act_ = nullptr;
+    delete pipeline_quant_act_pack4_;
+    pipeline_quant_act_pack4_ = nullptr;
+    delete pipeline_calib_;
+    pipeline_calib_ = nullptr;
+    delete pipeline_calib_pack4_;
+    pipeline_calib_pack4_ = nullptr;
     qdata_vk_.release();
     scales_vk_.release();
+    sub_scales_vk_.release();
+    smooth_inv_s_vk_.release();
+    calib_max_vk_.release();
     return 0;
 }
 
@@ -1474,18 +2232,125 @@ int QuantGemm::upload_model(ncnn::VkTransfer& cmd, const ncnn::Option& opt)
     raw_opt.use_fp16_packed = false;
     raw_opt.use_packing_layout = false;
 
-    cmd.record_upload(qdata_, qdata_vk_, raw_opt);
-    cmd.record_upload(scales_, scales_vk_, raw_opt);
-    if (qdata_vk_.empty() || scales_vk_.empty())
+    if (use_w8a8_int8_ && qtype_ == kQTypeQ8_0)
+    {
+        // Re-quantize group=32 Q8_0 weights to per-channel int8_t + float32 scale[N] once at load time
+        const int groups_per_row = K_ / group_size_;
+        const int k_u32 = K_ / 4;
+        const int8_t* src_q = reinterpret_cast<const int8_t*>(qdata_.data);
+        const uint16_t* src_s = reinterpret_cast<const uint16_t*>(scales_.data);
+
+        ncnn::Mat pc_qdata(N_ * k_u32, (size_t)4);
+        ncnn::Mat pc_scales(N_, (size_t)4);
+        if (pc_qdata.empty() || pc_scales.empty())
+            return -100;
+
+        int8_t* dst_q = reinterpret_cast<int8_t*>(pc_qdata.data);
+        float* dst_s = reinterpret_cast<float*>(pc_scales.data);
+
+        auto convert_rows = [&](int n_begin, int n_end) {
+            for (int n = n_begin; n < n_end; n++)
+            {
+                const int8_t* q_row = src_q + (size_t)n * K_;
+                const uint16_t* s_row = src_s + (size_t)n * groups_per_row;
+
+                float row_max = 0.0f;
+                for (int g = 0; g < groups_per_row; g++)
+                {
+                    const float sc = fp16_bits_to_f32(s_row[g]);
+                    const int8_t* qg = q_row + g * 32;
+                    int gmax = 0;
+                    for (int i = 0; i < 32; i++)
+                    {
+                        int v = qg[i] < 0 ? -int(qg[i]) : int(qg[i]);
+                        if (v > gmax) gmax = v;
+                    }
+                    const float abs_v = float(gmax) * std::fabs(sc);
+                    if (abs_v > row_max) row_max = abs_v;
+                }
+
+                const float w_scale = (row_max > 0.0f) ? (row_max / 127.0f) : 0.0f;
+                const float inv_w_scale = (row_max > 0.0f) ? (127.0f / row_max) : 0.0f;
+                dst_s[n] = w_scale;
+
+                int8_t* dq_row = dst_q + (size_t)n * K_;
+                for (int g = 0; g < groups_per_row; g++)
+                {
+                    const float ratio = fp16_bits_to_f32(s_row[g]) * inv_w_scale;
+                    const int8_t* qg = q_row + g * 32;
+                    int8_t* dqg = dq_row + g * 32;
+                    for (int i = 0; i < 32; i++)
+                    {
+                        int q = (int)std::lrintf(float(qg[i]) * ratio);
+                        if (q < -127) q = -127;
+                        if (q > 127) q = 127;
+                        dqg[i] = (int8_t)q;
+                    }
+                }
+            }
+        };
+
+        const int num_threads = std::max(1, std::min((int)std::thread::hardware_concurrency(), (N_ + 255) / 256));
+        if (num_threads <= 1)
+        {
+            convert_rows(0, N_);
+        }
+        else
+        {
+            std::vector<std::thread> workers;
+            workers.reserve((size_t)num_threads - 1);
+            const int chunk = (N_ + num_threads - 1) / num_threads;
+            for (int t = 1; t < num_threads; t++)
+            {
+                const int b = t * chunk;
+                const int e = std::min(N_, b + chunk);
+                if (b < e)
+                    workers.emplace_back(convert_rows, b, e);
+            }
+            convert_rows(0, std::min(N_, chunk));
+            for (auto& w : workers)
+                w.join();
+        }
+
+        cmd.record_upload(pc_qdata, qdata_vk_, raw_opt);
+        cmd.record_upload(pc_scales, scales_vk_, raw_opt);
+    }
+    else
+    {
+        cmd.record_upload(qdata_, qdata_vk_, raw_opt);
+        cmd.record_upload(scales_, scales_vk_, raw_opt);
+        if (qtype_ == kQTypeQ4_SQ)
+            cmd.record_upload(sub_scales_, sub_scales_vk_, raw_opt);
+        if (has_smooth_)
+            cmd.record_upload(smooth_inv_s_, smooth_inv_s_vk_, raw_opt);
+    }
+
+    if (calib_enabled_)
+    {
+        ncnn::Mat zeros(K_, (size_t)4);
+        if (!zeros.empty())
+        {
+            std::memset(zeros.data, 0, (size_t)K_ * 4);
+            cmd.record_upload(zeros, calib_max_vk_, raw_opt);
+        }
+    }
+
+    if (qdata_vk_.empty() || scales_vk_.empty()
+        || (qtype_ == kQTypeQ4_SQ && sub_scales_vk_.empty())
+        || (has_smooth_ && smooth_inv_s_vk_.empty()))
     {
         qdata_vk_.release();
         scales_vk_.release();
+        sub_scales_vk_.release();
+        smooth_inv_s_vk_.release();
         return -100;
     }
     if (opt.lightmode)
     {
         qdata_.release();
         scales_.release();
+        sub_scales_.release();
+        smooth_inv_s_.release();
     }
     return 0;
 }
@@ -1506,6 +2371,79 @@ int QuantGemm::forward(const ncnn::VkMat& bottom_blob, ncnn::VkMat& top_blob, nc
     top_blob.create(N_, bottom_blob.h, out_elemsize, elempack, opt.blob_vkallocator);
     if (top_blob.empty())
         return -100;
+
+    if (calib_enabled_ && !calib_max_vk_.empty())
+    {
+        const ncnn::Pipeline* cpipe = (elempack == 4) ? pipeline_calib_pack4_ : pipeline_calib_;
+        if (cpipe)
+        {
+            std::vector<ncnn::VkMat> c_bindings(2);
+            c_bindings[0] = bottom_blob;
+            c_bindings[1] = calib_max_vk_;
+            std::vector<ncnn::vk_constant_type> c_constants(2);
+            c_constants[0].i = M;
+            c_constants[1].i = K_;
+            ncnn::VkMat c_dispatcher;
+            c_dispatcher.w = K_;
+            c_dispatcher.h = 1;
+            c_dispatcher.c = 1;
+            cmd.record_pipeline(cpipe, c_bindings, c_constants, c_dispatcher);
+        }
+    }
+
+    if (use_w8a8_int8_ || use_w4a8_int8_)
+    {
+        const ncnn::Pipeline* qpipe = (elempack == 4) ? pipeline_quant_act_pack4_ : pipeline_quant_act_;
+        if (!qpipe)
+            return -1;
+
+        ncnn::VkMat act_i8;
+        act_i8.create(M * (K_ / 4), 4u, 1, opt.workspace_vkallocator);
+        ncnn::VkMat act_scale;
+        act_scale.create(M, 4u, 1, opt.workspace_vkallocator);
+        if (act_i8.empty() || act_scale.empty())
+            return -100;
+
+        // Pass 1: dynamic per-token INT8 activation quantization (with optional SmoothQuant inv_s[K])
+        std::vector<ncnn::VkMat> q_bindings(has_smooth_ ? 4 : 3);
+        q_bindings[0] = bottom_blob;
+        q_bindings[1] = act_i8;
+        q_bindings[2] = act_scale;
+        if (has_smooth_)
+            q_bindings[3] = smooth_inv_s_vk_;
+
+        std::vector<ncnn::vk_constant_type> q_constants(2);
+        q_constants[0].i = M;
+        q_constants[1].i = K_;
+
+        ncnn::VkMat q_dispatcher;
+        q_dispatcher.w = ((elempack == 4) ? (M / 4) : M) * 128;
+        q_dispatcher.h = 1;
+        q_dispatcher.c = 1;
+        cmd.record_pipeline(qpipe, q_bindings, q_constants, q_dispatcher);
+
+        // Pass 2: W8A8-INT8 or W4A8-INT8 16x16x32 Cooperative Matrix GEMM
+        std::vector<ncnn::VkMat> bindings(use_w4a8_int8_ ? 6 : 5);
+        bindings[0] = act_i8;
+        bindings[1] = act_scale;
+        bindings[2] = top_blob;
+        bindings[3] = qdata_vk_;
+        bindings[4] = scales_vk_;
+        if (use_w4a8_int8_)
+            bindings[5] = sub_scales_vk_;
+
+        std::vector<ncnn::vk_constant_type> constants(3);
+        constants[0].i = M;
+        constants[1].i = N_;
+        constants[2].i = K_;
+
+        ncnn::VkMat dispatcher;
+        dispatcher.w = ((N_ + 127) / 128) * 128;
+        dispatcher.h = (M + 63) / 64;
+        dispatcher.c = 1;
+        cmd.record_pipeline(pipe, bindings, constants, dispatcher);
+        return 0;
+    }
 
     std::vector<ncnn::VkMat> bindings(4);
     bindings[0] = bottom_blob;
