@@ -36,6 +36,7 @@ private:
     ncnn::VkMat qdata_vk_;
     ncnn::VkMat scales_vk_;
     ncnn::Pipeline* pipeline_;
+    ncnn::Pipeline* pipeline_pack4_;
     bool use_coopmat_;
 #endif
 };
