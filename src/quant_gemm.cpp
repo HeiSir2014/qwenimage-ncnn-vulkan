@@ -68,18 +68,22 @@ inline float fp16_bits_to_f32(uint16_t h)
 
 #if NCNN_VULKAN
 
-// Tiled 64x64x32 Shared-Memory Q8_0 GEMM (group_size = 32, 16x16 workgroup, 4x4 thread tile)
+// High-throughput SIMT Q8_0 GEMM (group_size = 32):
+// 64x128x32 tile, 16x16 workgroup (256 threads), 4x8 register tile, f16vec4 SMEM (13.8 KB),
+// concurrent A/B loading across warps, native FP16 dot() with FP32 accumulation.
 static const char k_quant_gemm_q8_shader[] = R"glsl(
 #version 450
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 
 #ifdef QUANT_GEMM_PACK4
 layout(binding = 0) readonly buffer bottom_blob { sfpvec4 bottom_blob_data[]; };
-layout(binding = 1) buffer top_blob { sfpvec4 top_blob_data[]; };
+layout(binding = 1) writeonly buffer top_blob { sfpvec4 top_blob_data[]; };
 #else
 layout(binding = 0) readonly buffer bottom_blob { sfp bottom_blob_data[]; };
-layout(binding = 1) buffer top_blob { sfp top_blob_data[]; };
+layout(binding = 1) writeonly buffer top_blob { sfp top_blob_data[]; };
 #endif
-layout(binding = 2) readonly buffer qdata_blob { uint qdata_data[]; };
+layout(binding = 2) readonly buffer qdata_blob { uvec4 qdata_data[]; };
 layout(binding = 3) readonly buffer scales_blob { uint scales_data[]; };
 
 layout(push_constant) uniform parameter
@@ -90,8 +94,19 @@ layout(push_constant) uniform parameter
     int groups_per_row;
 } p;
 
-shared float A_tile[64][33];
-shared float B_tile[64][33];
+shared f16vec4 A_tile[32][17];
+shared float16_t B_tile[32][136];
+
+f16vec4 unpack_i8x4_sc(uint w, float16_t sc)
+{
+    const int s = int(w);
+    return f16vec4(
+        float16_t(bitfieldExtract(s, 0, 8)),
+        float16_t(bitfieldExtract(s, 8, 8)),
+        float16_t(bitfieldExtract(s, 16, 8)),
+        float16_t(bitfieldExtract(s, 24, 8))
+    ) * sc;
+}
 
 void main()
 {
@@ -99,149 +114,182 @@ void main()
     const int ly = int(gl_LocalInvocationID.y);
     const int tid = ly * 16 + lx;
 
-    const int block_n = int(gl_WorkGroupID.x) * 64;
+    const int block_n = int(gl_WorkGroupID.x) * 128;
     const int block_m = int(gl_WorkGroupID.y) * 64;
 
-    float acc[4][4];
+    vec4 acc0[4];
+    vec4 acc1[4];
     for (int i = 0; i < 4; i++)
-        for (int j = 0; j < 4; j++)
-            acc[i][j] = 0.0;
+    {
+        acc0[i] = vec4(0.0);
+        acc1[i] = vec4(0.0);
+    }
 
-    const int k_u32_stride = p.K >> 2;
+    const int k_v4_stride = p.K >> 4;
 
     for (int g = 0; g < p.groups_per_row; g++)
     {
         const int k_base = g << 5;
 
-        // Cooperative load A_tile[64][32]
 #ifdef QUANT_GEMM_PACK4
+        if (tid < 128)
         {
-            const int block_mb = block_m >> 2;
+            const int rb = tid >> 3;
+            const int kg = tid & 7;
+            const int kl = kg << 2;
+            const int gmb = (block_m >> 2) + rb;
             const int M4 = p.M >> 2;
-            for (int i = 0; i < 2; i++)
+            if (gmb < M4)
             {
-                const int idx = tid + i * 256;
-                const int rb = idx >> 5;
-                const int col = idx & 31;
-                const int gmb = block_mb + rb;
-                const int r0 = rb << 2;
-                if (gmb < M4)
-                {
-                    const vec4 v = vec4(buffer_ld4(bottom_blob_data, gmb * p.K + k_base + col));
-                    A_tile[r0 + 0][col] = v.x;
-                    A_tile[r0 + 1][col] = v.y;
-                    A_tile[r0 + 2][col] = v.z;
-                    A_tile[r0 + 3][col] = v.w;
-                }
-                else
-                {
-                    A_tile[r0 + 0][col] = 0.0;
-                    A_tile[r0 + 1][col] = 0.0;
-                    A_tile[r0 + 2][col] = 0.0;
-                    A_tile[r0 + 3][col] = 0.0;
-                }
+                const int row_base = gmb * p.K + k_base + kl;
+                A_tile[kl + 0][rb] = f16vec4(buffer_ld4(bottom_blob_data, row_base + 0));
+                A_tile[kl + 1][rb] = f16vec4(buffer_ld4(bottom_blob_data, row_base + 1));
+                A_tile[kl + 2][rb] = f16vec4(buffer_ld4(bottom_blob_data, row_base + 2));
+                A_tile[kl + 3][rb] = f16vec4(buffer_ld4(bottom_blob_data, row_base + 3));
+            }
+            else
+            {
+                A_tile[kl + 0][rb] = f16vec4(0.0);
+                A_tile[kl + 1][rb] = f16vec4(0.0);
+                A_tile[kl + 2][rb] = f16vec4(0.0);
+                A_tile[kl + 3][rb] = f16vec4(0.0);
             }
         }
-#else
-        for (int i = 0; i < 8; i++)
+        else
         {
-            const int idx = tid + i * 256;
-            const int row = idx >> 5;
-            const int col = idx & 31;
-            const int gm = block_m + row;
-            if (gm < p.M)
-                A_tile[row][col] = float(buffer_ld1(bottom_blob_data, gm * p.K + k_base + col));
-            else
-                A_tile[row][col] = 0.0;
-        }
-#endif
-
-        // Cooperative load + dequant B_tile[64][32] (2 uint32 = 8 int8 per thread)
-        for (int i = 0; i < 2; i++)
-        {
-            const int idx = tid + i * 256;
-            const int row = idx >> 3;
-            const int ucol = idx & 7;
+            const int row = tid - 128;
             const int gn = block_n + row;
             if (gn < p.N)
             {
-                float sc = 0.0;
-                if (ucol == 0)
-                {
-                    const int s_idx = gn * p.groups_per_row + g;
-                    const vec2 sp = unpackHalf2x16(scales_data[s_idx >> 1]);
-                    sc = ((s_idx & 1) == 0) ? sp.x : sp.y;
-                }
-                sc = subgroupShuffle(sc, uint(lane & ~7));
-                const int packed = int(qdata_data[gn * k_u32_stride + (g << 3) + ucol]);
-                const int c0 = ucol << 2;
-                B_tile[row][c0 + 0] = float(bitfieldExtract(packed, 0, 8)) * sc;
-                B_tile[row][c0 + 1] = float(bitfieldExtract(packed, 8, 8)) * sc;
-                B_tile[row][c0 + 2] = float(bitfieldExtract(packed, 16, 8)) * sc;
-                B_tile[row][c0 + 3] = float(bitfieldExtract(packed, 24, 8)) * sc;
+                const int s_idx = gn * p.groups_per_row + g;
+                const vec2 sp = unpackHalf2x16(scales_data[s_idx >> 1]);
+                const float16_t sc = float16_t(((s_idx & 1) == 0) ? sp.x : sp.y);
+                const int base = gn * k_v4_stride + (g << 1);
+                const uvec4 qv0 = qdata_data[base + 0];
+                const uvec4 qv1 = qdata_data[base + 1];
+                f16vec4 t;
+                t = unpack_i8x4_sc(qv0.x, sc); B_tile[0][row]=t.x; B_tile[1][row]=t.y; B_tile[2][row]=t.z; B_tile[3][row]=t.w;
+                t = unpack_i8x4_sc(qv0.y, sc); B_tile[4][row]=t.x; B_tile[5][row]=t.y; B_tile[6][row]=t.z; B_tile[7][row]=t.w;
+                t = unpack_i8x4_sc(qv0.z, sc); B_tile[8][row]=t.x; B_tile[9][row]=t.y; B_tile[10][row]=t.z; B_tile[11][row]=t.w;
+                t = unpack_i8x4_sc(qv0.w, sc); B_tile[12][row]=t.x; B_tile[13][row]=t.y; B_tile[14][row]=t.z; B_tile[15][row]=t.w;
+                t = unpack_i8x4_sc(qv1.x, sc); B_tile[16][row]=t.x; B_tile[17][row]=t.y; B_tile[18][row]=t.z; B_tile[19][row]=t.w;
+                t = unpack_i8x4_sc(qv1.y, sc); B_tile[20][row]=t.x; B_tile[21][row]=t.y; B_tile[22][row]=t.z; B_tile[23][row]=t.w;
+                t = unpack_i8x4_sc(qv1.z, sc); B_tile[24][row]=t.x; B_tile[25][row]=t.y; B_tile[26][row]=t.z; B_tile[27][row]=t.w;
+                t = unpack_i8x4_sc(qv1.w, sc); B_tile[28][row]=t.x; B_tile[29][row]=t.y; B_tile[30][row]=t.z; B_tile[31][row]=t.w;
             }
             else
             {
-                const int c0 = ucol << 2;
-                B_tile[row][c0 + 0] = 0.0;
-                B_tile[row][c0 + 1] = 0.0;
-                B_tile[row][c0 + 2] = 0.0;
-                B_tile[row][c0 + 3] = 0.0;
+                for (int k = 0; k < 32; k++)
+                    B_tile[k][row] = float16_t(0.0);
             }
         }
+#else
+        for (int i = 0; i < 2; i++)
+        {
+            const int idx = tid + i * 256;
+            const int rb = idx >> 5;
+            const int kl = idx & 31;
+            const int gm0 = block_m + (rb << 2);
+            const int k = k_base + kl;
+            A_tile[kl][rb] = f16vec4(
+                (gm0 + 0 < p.M) ? float(buffer_ld1(bottom_blob_data, (gm0 + 0) * p.K + k)) : 0.0,
+                (gm0 + 1 < p.M) ? float(buffer_ld1(bottom_blob_data, (gm0 + 1) * p.K + k)) : 0.0,
+                (gm0 + 2 < p.M) ? float(buffer_ld1(bottom_blob_data, (gm0 + 2) * p.K + k)) : 0.0,
+                (gm0 + 3 < p.M) ? float(buffer_ld1(bottom_blob_data, (gm0 + 3) * p.K + k)) : 0.0
+            );
+        }
+        if (tid < 128)
+        {
+            const int gn = block_n + tid;
+            if (gn < p.N)
+            {
+                const int s_idx = gn * p.groups_per_row + g;
+                const vec2 sp = unpackHalf2x16(scales_data[s_idx >> 1]);
+                const float16_t sc = float16_t(((s_idx & 1) == 0) ? sp.x : sp.y);
+                const int base = gn * k_v4_stride + (g << 1);
+                const uvec4 qv0 = qdata_data[base + 0];
+                const uvec4 qv1 = qdata_data[base + 1];
+                f16vec4 t;
+                t = unpack_i8x4_sc(qv0.x, sc); B_tile[0][tid]=t.x; B_tile[1][tid]=t.y; B_tile[2][tid]=t.z; B_tile[3][tid]=t.w;
+                t = unpack_i8x4_sc(qv0.y, sc); B_tile[4][tid]=t.x; B_tile[5][tid]=t.y; B_tile[6][tid]=t.z; B_tile[7][tid]=t.w;
+                t = unpack_i8x4_sc(qv0.z, sc); B_tile[8][tid]=t.x; B_tile[9][tid]=t.y; B_tile[10][tid]=t.z; B_tile[11][tid]=t.w;
+                t = unpack_i8x4_sc(qv0.w, sc); B_tile[12][tid]=t.x; B_tile[13][tid]=t.y; B_tile[14][tid]=t.z; B_tile[15][tid]=t.w;
+                t = unpack_i8x4_sc(qv1.x, sc); B_tile[16][tid]=t.x; B_tile[17][tid]=t.y; B_tile[18][tid]=t.z; B_tile[19][tid]=t.w;
+                t = unpack_i8x4_sc(qv1.y, sc); B_tile[20][tid]=t.x; B_tile[21][tid]=t.y; B_tile[22][tid]=t.z; B_tile[23][tid]=t.w;
+                t = unpack_i8x4_sc(qv1.z, sc); B_tile[24][tid]=t.x; B_tile[25][tid]=t.y; B_tile[26][tid]=t.z; B_tile[27][tid]=t.w;
+                t = unpack_i8x4_sc(qv1.w, sc); B_tile[28][tid]=t.x; B_tile[29][tid]=t.y; B_tile[30][tid]=t.z; B_tile[31][tid]=t.w;
+            }
+            else
+            {
+                for (int k = 0; k < 32; k++)
+                    B_tile[k][tid] = float16_t(0.0);
+            }
+        }
+#endif
 
         barrier();
 
-        const int m0 = ly << 2;
-        const int n0 = lx << 2;
+        const int n0 = lx << 3;
+        f16vec4 kacc0[4];
+        f16vec4 kacc1[4];
+        for (int i = 0; i < 4; i++)
+        {
+            kacc0[i] = f16vec4(0.0);
+            kacc1[i] = f16vec4(0.0);
+        }
         for (int k = 0; k < 32; k++)
         {
-            const float a0 = A_tile[m0 + 0][k];
-            const float a1 = A_tile[m0 + 1][k];
-            const float a2 = A_tile[m0 + 2][k];
-            const float a3 = A_tile[m0 + 3][k];
-
-            const float b0 = B_tile[n0 + 0][k];
-            const float b1 = B_tile[n0 + 1][k];
-            const float b2 = B_tile[n0 + 2][k];
-            const float b3 = B_tile[n0 + 3][k];
-
-            acc[0][0] += a0 * b0; acc[0][1] += a0 * b1; acc[0][2] += a0 * b2; acc[0][3] += a0 * b3;
-            acc[1][0] += a1 * b0; acc[1][1] += a1 * b1; acc[1][2] += a1 * b2; acc[1][3] += a1 * b3;
-            acc[2][0] += a2 * b0; acc[2][1] += a2 * b1; acc[2][2] += a2 * b2; acc[2][3] += a2 * b3;
-            acc[3][0] += a3 * b0; acc[3][1] += a3 * b1; acc[3][2] += a3 * b2; acc[3][3] += a3 * b3;
+            const f16vec4 a = A_tile[k][ly];
+            const f16vec4 b0 = f16vec4(B_tile[k][n0 + 0], B_tile[k][n0 + 1], B_tile[k][n0 + 2], B_tile[k][n0 + 3]);
+            const f16vec4 b1 = f16vec4(B_tile[k][n0 + 4], B_tile[k][n0 + 5], B_tile[k][n0 + 6], B_tile[k][n0 + 7]);
+            kacc0[0] = fma(f16vec4(a.x), b0, kacc0[0]);
+            kacc1[0] = fma(f16vec4(a.x), b1, kacc1[0]);
+            kacc0[1] = fma(f16vec4(a.y), b0, kacc0[1]);
+            kacc1[1] = fma(f16vec4(a.y), b1, kacc1[1]);
+            kacc0[2] = fma(f16vec4(a.z), b0, kacc0[2]);
+            kacc1[2] = fma(f16vec4(a.z), b1, kacc1[2]);
+            kacc0[3] = fma(f16vec4(a.w), b0, kacc0[3]);
+            kacc1[3] = fma(f16vec4(a.w), b1, kacc1[3]);
+        }
+        for (int i = 0; i < 4; i++)
+        {
+            acc0[i] += vec4(kacc0[i]);
+            acc1[i] += vec4(kacc1[i]);
         }
 
         barrier();
     }
 
+    const int gn0 = block_n + (lx << 3);
 #ifdef QUANT_GEMM_PACK4
     const int gmb = (block_m >> 2) + ly;
     const int M4 = p.M >> 2;
-    const int gn0 = block_n + (lx << 2);
     if (gmb < M4)
     {
-        for (int j = 0; j < 4; j++)
-        {
-            const int gn = gn0 + j;
-            if (gn < p.N)
-                buffer_st4(top_blob_data, gmb * p.N + gn, afpvec4(acc[0][j], acc[1][j], acc[2][j], acc[3][j]));
-        }
+        if (gn0 + 0 < p.N) buffer_st4(top_blob_data, gmb * p.N + gn0 + 0, afpvec4(acc0[0].x, acc0[1].x, acc0[2].x, acc0[3].x));
+        if (gn0 + 1 < p.N) buffer_st4(top_blob_data, gmb * p.N + gn0 + 1, afpvec4(acc0[0].y, acc0[1].y, acc0[2].y, acc0[3].y));
+        if (gn0 + 2 < p.N) buffer_st4(top_blob_data, gmb * p.N + gn0 + 2, afpvec4(acc0[0].z, acc0[1].z, acc0[2].z, acc0[3].z));
+        if (gn0 + 3 < p.N) buffer_st4(top_blob_data, gmb * p.N + gn0 + 3, afpvec4(acc0[0].w, acc0[1].w, acc0[2].w, acc0[3].w));
+        if (gn0 + 4 < p.N) buffer_st4(top_blob_data, gmb * p.N + gn0 + 4, afpvec4(acc1[0].x, acc1[1].x, acc1[2].x, acc1[3].x));
+        if (gn0 + 5 < p.N) buffer_st4(top_blob_data, gmb * p.N + gn0 + 5, afpvec4(acc1[0].y, acc1[1].y, acc1[2].y, acc1[3].y));
+        if (gn0 + 6 < p.N) buffer_st4(top_blob_data, gmb * p.N + gn0 + 6, afpvec4(acc1[0].z, acc1[1].z, acc1[2].z, acc1[3].z));
+        if (gn0 + 7 < p.N) buffer_st4(top_blob_data, gmb * p.N + gn0 + 7, afpvec4(acc1[0].w, acc1[1].w, acc1[2].w, acc1[3].w));
     }
 #else
     const int gm0 = block_m + (ly << 2);
-    const int gn0 = block_n + (lx << 2);
     for (int i = 0; i < 4; i++)
     {
         const int gm = gm0 + i;
         if (gm >= p.M)
             break;
-        for (int j = 0; j < 4; j++)
-        {
-            const int gn = gn0 + j;
-            if (gn < p.N)
-                buffer_st1(top_blob_data, gm * p.N + gn, acc[i][j]);
-        }
+        if (gn0 + 0 < p.N) buffer_st1(top_blob_data, gm * p.N + gn0 + 0, afp(acc0[i].x));
+        if (gn0 + 1 < p.N) buffer_st1(top_blob_data, gm * p.N + gn0 + 1, afp(acc0[i].y));
+        if (gn0 + 2 < p.N) buffer_st1(top_blob_data, gm * p.N + gn0 + 2, afp(acc0[i].z));
+        if (gn0 + 3 < p.N) buffer_st1(top_blob_data, gm * p.N + gn0 + 3, afp(acc0[i].w));
+        if (gn0 + 4 < p.N) buffer_st1(top_blob_data, gm * p.N + gn0 + 4, afp(acc1[i].x));
+        if (gn0 + 5 < p.N) buffer_st1(top_blob_data, gm * p.N + gn0 + 5, afp(acc1[i].y));
+        if (gn0 + 6 < p.N) buffer_st1(top_blob_data, gm * p.N + gn0 + 6, afp(acc1[i].z));
+        if (gn0 + 7 < p.N) buffer_st1(top_blob_data, gm * p.N + gn0 + 7, afp(acc1[i].w));
     }
 #endif
 }
@@ -343,11 +391,9 @@ void main()
             const int c0 = ucol << 3;
             if (gn < p.N)
             {
-                vec2 sm = vec2(0.0);
-                if (ucol == 0)
-                    sm = unpackHalf2x16(scales_data[gn * p.groups_per_row + g]);
-                const float sc = subgroupShuffle(sm.x, uint(lane & ~3));
-                const float mn = subgroupShuffle(sm.y, uint(lane & ~3));
+                const vec2 sm = unpackHalf2x16(scales_data[gn * p.groups_per_row + g]);
+                const float sc = sm.x;
+                const float mn = sm.y;
                 const uint packed = qdata_data[gn * k_u32_stride + (g << 2) + ucol];
                 B_tile[row][c0 + 0] = float((packed >> 0)  & 0xFu) * sc + mn;
                 B_tile[row][c0 + 1] = float((packed >> 4)  & 0xFu) * sc + mn;
@@ -1759,6 +1805,463 @@ void main()
 }
 )GLSL";
 
+// High-throughput SIMT fallback for Q4_SQ (kQTypeQ4_SQ = 5) on GPUs without INT8 CoopMat (e.g. Apple Silicon / MoltenVK):
+// 64x128x32 tile, 16x16 workgroup (256 threads), 4x8 register tile (32 acc regs = zero spilling),
+// f16vec4 SMEM (13.8 KB), concurrent A/B loading across warps, 1/128 lossless prescaling for native FP16 dot(),
+// FP32 accumulation, and w_scale[N] * 128.0 in epilogue.
+static const char* k_quant_gemm_q4_sq_simt_shader = R"GLSL(
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+#ifdef QUANT_GEMM_PACK4
+layout(binding = 0) readonly buffer bottom_blob { sfpvec4 bottom_blob_data[]; };
+layout(binding = 1) writeonly buffer top_blob { sfpvec4 top_blob_data[]; };
+#else
+layout(binding = 0) readonly buffer bottom_blob { sfp bottom_blob_data[]; };
+layout(binding = 1) writeonly buffer top_blob { sfp top_blob_data[]; };
+#endif
+layout(binding = 2) readonly buffer qdata_blob { uvec4 qdata_data[]; };
+layout(binding = 3) readonly buffer scales_blob { float scales_data[]; };
+layout(binding = 4) readonly buffer sub_scales_blob { uint sub_scales_data[]; };
+layout(binding = 5) readonly buffer smooth_blob { float smooth_data[]; };
+
+layout(push_constant) uniform parameter
+{
+    int M;
+    int N;
+    int K;
+    int groups_per_row;
+} p;
+
+shared f16vec4 A_tile[32][17];
+shared float16_t B_tile[32][136];
+
+f16vec4 unpack_q4_lo(uint w, float16_t ss)
+{
+    return f16vec4(
+        float16_t(int(w & 0xFu) - 8),
+        float16_t(int((w >> 4) & 0xFu) - 8),
+        float16_t(int((w >> 8) & 0xFu) - 8),
+        float16_t(int((w >> 12) & 0xFu) - 8)
+    ) * ss;
+}
+
+f16vec4 unpack_q4_hi(uint w, float16_t ss)
+{
+    return f16vec4(
+        float16_t(int((w >> 16) & 0xFu) - 8),
+        float16_t(int((w >> 20) & 0xFu) - 8),
+        float16_t(int((w >> 24) & 0xFu) - 8),
+        float16_t(int((w >> 28) & 0xFu) - 8)
+    ) * ss;
+}
+
+void main()
+{
+    const int lx = int(gl_LocalInvocationID.x);
+    const int ly = int(gl_LocalInvocationID.y);
+    const int tid = ly * 16 + lx;
+
+    const int block_n = int(gl_WorkGroupID.x) * 128;
+    const int block_m = int(gl_WorkGroupID.y) * 64;
+
+    vec4 acc0[4];
+    vec4 acc1[4];
+    for (int i = 0; i < 4; i++)
+    {
+        acc0[i] = vec4(0.0);
+        acc1[i] = vec4(0.0);
+    }
+
+    for (int g = 0; g < p.groups_per_row; g++)
+    {
+        const int k_base = g << 5;
+
+#ifdef QUANT_GEMM_PACK4
+        if (tid < 128)
+        {
+            const int rb = tid >> 3;
+            const int kg = tid & 7;
+            const int kl = kg << 2;
+            const int gmb = (block_m >> 2) + rb;
+            const int M4 = p.M >> 2;
+            if (gmb < M4)
+            {
+                const int k0 = k_base + kl;
+                const int row_base = gmb * p.K + k0;
+                A_tile[kl + 0][rb] = f16vec4(vec4(buffer_ld4(bottom_blob_data, row_base + 0)) * smooth_data[k0 + 0]);
+                A_tile[kl + 1][rb] = f16vec4(vec4(buffer_ld4(bottom_blob_data, row_base + 1)) * smooth_data[k0 + 1]);
+                A_tile[kl + 2][rb] = f16vec4(vec4(buffer_ld4(bottom_blob_data, row_base + 2)) * smooth_data[k0 + 2]);
+                A_tile[kl + 3][rb] = f16vec4(vec4(buffer_ld4(bottom_blob_data, row_base + 3)) * smooth_data[k0 + 3]);
+            }
+            else
+            {
+                A_tile[kl + 0][rb] = f16vec4(0.0);
+                A_tile[kl + 1][rb] = f16vec4(0.0);
+                A_tile[kl + 2][rb] = f16vec4(0.0);
+                A_tile[kl + 3][rb] = f16vec4(0.0);
+            }
+        }
+        else
+        {
+            const int row = tid - 128;
+            const int gn = block_n + row;
+            if (gn < p.N)
+            {
+                const int g_idx = gn * p.groups_per_row + g;
+                const uvec4 qv = qdata_data[g_idx];
+                const float16_t ss = float16_t(int((sub_scales_data[g_idx >> 2] >> ((g_idx & 3) * 8)) & 0xFFu)) * float16_t(0.0078125);
+                f16vec4 t;
+                t = unpack_q4_lo(qv.x, ss); B_tile[0][row]=t.x; B_tile[1][row]=t.y; B_tile[2][row]=t.z; B_tile[3][row]=t.w;
+                t = unpack_q4_hi(qv.x, ss); B_tile[4][row]=t.x; B_tile[5][row]=t.y; B_tile[6][row]=t.z; B_tile[7][row]=t.w;
+                t = unpack_q4_lo(qv.y, ss); B_tile[8][row]=t.x; B_tile[9][row]=t.y; B_tile[10][row]=t.z; B_tile[11][row]=t.w;
+                t = unpack_q4_hi(qv.y, ss); B_tile[12][row]=t.x; B_tile[13][row]=t.y; B_tile[14][row]=t.z; B_tile[15][row]=t.w;
+                t = unpack_q4_lo(qv.z, ss); B_tile[16][row]=t.x; B_tile[17][row]=t.y; B_tile[18][row]=t.z; B_tile[19][row]=t.w;
+                t = unpack_q4_hi(qv.z, ss); B_tile[20][row]=t.x; B_tile[21][row]=t.y; B_tile[22][row]=t.z; B_tile[23][row]=t.w;
+                t = unpack_q4_lo(qv.w, ss); B_tile[24][row]=t.x; B_tile[25][row]=t.y; B_tile[26][row]=t.z; B_tile[27][row]=t.w;
+                t = unpack_q4_hi(qv.w, ss); B_tile[28][row]=t.x; B_tile[29][row]=t.y; B_tile[30][row]=t.z; B_tile[31][row]=t.w;
+            }
+            else
+            {
+                for (int k = 0; k < 32; k++)
+                    B_tile[k][row] = float16_t(0.0);
+            }
+        }
+#else
+        for (int i = 0; i < 2; i++)
+        {
+            const int idx = tid + i * 256;
+            const int rb = idx >> 5;
+            const int kl = idx & 31;
+            const int gm0 = block_m + (rb << 2);
+            const int k = k_base + kl;
+            const float sm = smooth_data[k];
+            A_tile[kl][rb] = f16vec4(
+                (gm0 + 0 < p.M) ? float(buffer_ld1(bottom_blob_data, (gm0 + 0) * p.K + k)) * sm : 0.0,
+                (gm0 + 1 < p.M) ? float(buffer_ld1(bottom_blob_data, (gm0 + 1) * p.K + k)) * sm : 0.0,
+                (gm0 + 2 < p.M) ? float(buffer_ld1(bottom_blob_data, (gm0 + 2) * p.K + k)) * sm : 0.0,
+                (gm0 + 3 < p.M) ? float(buffer_ld1(bottom_blob_data, (gm0 + 3) * p.K + k)) * sm : 0.0
+            );
+        }
+        if (tid < 128)
+        {
+            const int gn = block_n + tid;
+            if (gn < p.N)
+            {
+                const int g_idx = gn * p.groups_per_row + g;
+                const uvec4 qv = qdata_data[g_idx];
+                const float16_t ss = float16_t(int((sub_scales_data[g_idx >> 2] >> ((g_idx & 3) * 8)) & 0xFFu)) * float16_t(0.0078125);
+                f16vec4 t;
+                t = unpack_q4_lo(qv.x, ss); B_tile[0][tid]=t.x; B_tile[1][tid]=t.y; B_tile[2][tid]=t.z; B_tile[3][tid]=t.w;
+                t = unpack_q4_hi(qv.x, ss); B_tile[4][tid]=t.x; B_tile[5][tid]=t.y; B_tile[6][tid]=t.z; B_tile[7][tid]=t.w;
+                t = unpack_q4_lo(qv.y, ss); B_tile[8][tid]=t.x; B_tile[9][tid]=t.y; B_tile[10][tid]=t.z; B_tile[11][tid]=t.w;
+                t = unpack_q4_hi(qv.y, ss); B_tile[12][tid]=t.x; B_tile[13][tid]=t.y; B_tile[14][tid]=t.z; B_tile[15][tid]=t.w;
+                t = unpack_q4_lo(qv.z, ss); B_tile[16][tid]=t.x; B_tile[17][tid]=t.y; B_tile[18][tid]=t.z; B_tile[19][tid]=t.w;
+                t = unpack_q4_hi(qv.z, ss); B_tile[20][tid]=t.x; B_tile[21][tid]=t.y; B_tile[22][tid]=t.z; B_tile[23][tid]=t.w;
+                t = unpack_q4_lo(qv.w, ss); B_tile[24][tid]=t.x; B_tile[25][tid]=t.y; B_tile[26][tid]=t.z; B_tile[27][tid]=t.w;
+                t = unpack_q4_hi(qv.w, ss); B_tile[28][tid]=t.x; B_tile[29][tid]=t.y; B_tile[30][tid]=t.z; B_tile[31][tid]=t.w;
+            }
+            else
+            {
+                for (int k = 0; k < 32; k++)
+                    B_tile[k][tid] = float16_t(0.0);
+            }
+        }
+#endif
+
+        barrier();
+
+        const int n0 = lx << 3;
+        f16vec4 kacc0[4];
+        f16vec4 kacc1[4];
+        for (int i = 0; i < 4; i++)
+        {
+            kacc0[i] = f16vec4(0.0);
+            kacc1[i] = f16vec4(0.0);
+        }
+        for (int k = 0; k < 32; k++)
+        {
+            const f16vec4 a = A_tile[k][ly];
+            const f16vec4 b0 = f16vec4(B_tile[k][n0 + 0], B_tile[k][n0 + 1], B_tile[k][n0 + 2], B_tile[k][n0 + 3]);
+            const f16vec4 b1 = f16vec4(B_tile[k][n0 + 4], B_tile[k][n0 + 5], B_tile[k][n0 + 6], B_tile[k][n0 + 7]);
+            kacc0[0] = fma(f16vec4(a.x), b0, kacc0[0]);
+            kacc1[0] = fma(f16vec4(a.x), b1, kacc1[0]);
+            kacc0[1] = fma(f16vec4(a.y), b0, kacc0[1]);
+            kacc1[1] = fma(f16vec4(a.y), b1, kacc1[1]);
+            kacc0[2] = fma(f16vec4(a.z), b0, kacc0[2]);
+            kacc1[2] = fma(f16vec4(a.z), b1, kacc1[2]);
+            kacc0[3] = fma(f16vec4(a.w), b0, kacc0[3]);
+            kacc1[3] = fma(f16vec4(a.w), b1, kacc1[3]);
+        }
+        for (int i = 0; i < 4; i++)
+        {
+            acc0[i] += vec4(kacc0[i]);
+            acc1[i] += vec4(kacc1[i]);
+        }
+
+        barrier();
+    }
+
+    const int gn0 = block_n + (lx << 3);
+#ifdef QUANT_GEMM_PACK4
+    const int gmb = (block_m >> 2) + ly;
+    const int M4 = p.M >> 2;
+    if (gmb < M4)
+    {
+        if (gn0 + 0 < p.N) { float sw = scales_data[gn0 + 0] * 128.0; buffer_st4(top_blob_data, gmb * p.N + gn0 + 0, afpvec4(acc0[0].x*sw, acc0[1].x*sw, acc0[2].x*sw, acc0[3].x*sw)); }
+        if (gn0 + 1 < p.N) { float sw = scales_data[gn0 + 1] * 128.0; buffer_st4(top_blob_data, gmb * p.N + gn0 + 1, afpvec4(acc0[0].y*sw, acc0[1].y*sw, acc0[2].y*sw, acc0[3].y*sw)); }
+        if (gn0 + 2 < p.N) { float sw = scales_data[gn0 + 2] * 128.0; buffer_st4(top_blob_data, gmb * p.N + gn0 + 2, afpvec4(acc0[0].z*sw, acc0[1].z*sw, acc0[2].z*sw, acc0[3].z*sw)); }
+        if (gn0 + 3 < p.N) { float sw = scales_data[gn0 + 3] * 128.0; buffer_st4(top_blob_data, gmb * p.N + gn0 + 3, afpvec4(acc0[0].w*sw, acc0[1].w*sw, acc0[2].w*sw, acc0[3].w*sw)); }
+        if (gn0 + 4 < p.N) { float sw = scales_data[gn0 + 4] * 128.0; buffer_st4(top_blob_data, gmb * p.N + gn0 + 4, afpvec4(acc1[0].x*sw, acc1[1].x*sw, acc1[2].x*sw, acc1[3].x*sw)); }
+        if (gn0 + 5 < p.N) { float sw = scales_data[gn0 + 5] * 128.0; buffer_st4(top_blob_data, gmb * p.N + gn0 + 5, afpvec4(acc1[0].y*sw, acc1[1].y*sw, acc1[2].y*sw, acc1[3].y*sw)); }
+        if (gn0 + 6 < p.N) { float sw = scales_data[gn0 + 6] * 128.0; buffer_st4(top_blob_data, gmb * p.N + gn0 + 6, afpvec4(acc1[0].z*sw, acc1[1].z*sw, acc1[2].z*sw, acc1[3].z*sw)); }
+        if (gn0 + 7 < p.N) { float sw = scales_data[gn0 + 7] * 128.0; buffer_st4(top_blob_data, gmb * p.N + gn0 + 7, afpvec4(acc1[0].w*sw, acc1[1].w*sw, acc1[2].w*sw, acc1[3].w*sw)); }
+    }
+#else
+    const int gm0 = block_m + (ly << 2);
+    for (int i = 0; i < 4; i++)
+    {
+        const int gm = gm0 + i;
+        if (gm >= p.M)
+            break;
+        if (gn0 + 0 < p.N) buffer_st1(top_blob_data, gm * p.N + gn0 + 0, afp(acc0[i].x * scales_data[gn0 + 0] * 128.0));
+        if (gn0 + 1 < p.N) buffer_st1(top_blob_data, gm * p.N + gn0 + 1, afp(acc0[i].y * scales_data[gn0 + 1] * 128.0));
+        if (gn0 + 2 < p.N) buffer_st1(top_blob_data, gm * p.N + gn0 + 2, afp(acc0[i].z * scales_data[gn0 + 2] * 128.0));
+        if (gn0 + 3 < p.N) buffer_st1(top_blob_data, gm * p.N + gn0 + 3, afp(acc0[i].w * scales_data[gn0 + 3] * 128.0));
+        if (gn0 + 4 < p.N) buffer_st1(top_blob_data, gm * p.N + gn0 + 4, afp(acc1[i].x * scales_data[gn0 + 4] * 128.0));
+        if (gn0 + 5 < p.N) buffer_st1(top_blob_data, gm * p.N + gn0 + 5, afp(acc1[i].y * scales_data[gn0 + 5] * 128.0));
+        if (gn0 + 6 < p.N) buffer_st1(top_blob_data, gm * p.N + gn0 + 6, afp(acc1[i].z * scales_data[gn0 + 6] * 128.0));
+        if (gn0 + 7 < p.N) buffer_st1(top_blob_data, gm * p.N + gn0 + 7, afp(acc1[i].w * scales_data[gn0 + 7] * 128.0));
+    }
+#endif
+}
+)GLSL";
+
+// High-throughput SIMT fallback for Q8_SQ (kQTypeQ8_SQ = 6) on GPUs without INT8 CoopMat:
+// 64x128x32 tile, 16x16 workgroup (256 threads), 4x8 register tile, f16vec4 SMEM (13.8 KB),
+// concurrent A/B loading, 1/128 lossless prescaling for native FP16 dot(), w_scale[N] * 128.0 in epilogue.
+static const char* k_quant_gemm_q8_sq_simt_shader = R"GLSL(
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+#ifdef QUANT_GEMM_PACK4
+layout(binding = 0) readonly buffer bottom_blob { sfpvec4 bottom_blob_data[]; };
+layout(binding = 1) writeonly buffer top_blob { sfpvec4 top_blob_data[]; };
+#else
+layout(binding = 0) readonly buffer bottom_blob { sfp bottom_blob_data[]; };
+layout(binding = 1) writeonly buffer top_blob { sfp top_blob_data[]; };
+#endif
+layout(binding = 2) readonly buffer qdata_blob { uvec4 qdata_data[]; };
+layout(binding = 3) readonly buffer scales_blob { float scales_data[]; };
+layout(binding = 4) readonly buffer smooth_blob { float smooth_data[]; };
+
+layout(push_constant) uniform parameter
+{
+    int M;
+    int N;
+    int K;
+    int groups_per_row;
+} p;
+
+shared f16vec4 A_tile[32][17];
+shared float16_t B_tile[32][136];
+
+f16vec4 unpack_i8x4_scaled(uint w)
+{
+    const int s = int(w);
+    return f16vec4(
+        float16_t(bitfieldExtract(s, 0, 8)),
+        float16_t(bitfieldExtract(s, 8, 8)),
+        float16_t(bitfieldExtract(s, 16, 8)),
+        float16_t(bitfieldExtract(s, 24, 8))
+    ) * float16_t(0.0078125);
+}
+
+void main()
+{
+    const int lx = int(gl_LocalInvocationID.x);
+    const int ly = int(gl_LocalInvocationID.y);
+    const int tid = ly * 16 + lx;
+
+    const int block_n = int(gl_WorkGroupID.x) * 128;
+    const int block_m = int(gl_WorkGroupID.y) * 64;
+
+    vec4 acc0[4];
+    vec4 acc1[4];
+    for (int i = 0; i < 4; i++)
+    {
+        acc0[i] = vec4(0.0);
+        acc1[i] = vec4(0.0);
+    }
+
+    const int k_v4_stride = p.K >> 4;
+
+    for (int g = 0; g < p.groups_per_row; g++)
+    {
+        const int k_base = g << 5;
+
+#ifdef QUANT_GEMM_PACK4
+        if (tid < 128)
+        {
+            const int rb = tid >> 3;
+            const int kg = tid & 7;
+            const int kl = kg << 2;
+            const int gmb = (block_m >> 2) + rb;
+            const int M4 = p.M >> 2;
+            if (gmb < M4)
+            {
+                const int k0 = k_base + kl;
+                const int row_base = gmb * p.K + k0;
+                A_tile[kl + 0][rb] = f16vec4(vec4(buffer_ld4(bottom_blob_data, row_base + 0)) * smooth_data[k0 + 0]);
+                A_tile[kl + 1][rb] = f16vec4(vec4(buffer_ld4(bottom_blob_data, row_base + 1)) * smooth_data[k0 + 1]);
+                A_tile[kl + 2][rb] = f16vec4(vec4(buffer_ld4(bottom_blob_data, row_base + 2)) * smooth_data[k0 + 2]);
+                A_tile[kl + 3][rb] = f16vec4(vec4(buffer_ld4(bottom_blob_data, row_base + 3)) * smooth_data[k0 + 3]);
+            }
+            else
+            {
+                A_tile[kl + 0][rb] = f16vec4(0.0);
+                A_tile[kl + 1][rb] = f16vec4(0.0);
+                A_tile[kl + 2][rb] = f16vec4(0.0);
+                A_tile[kl + 3][rb] = f16vec4(0.0);
+            }
+        }
+        else
+        {
+            const int row = tid - 128;
+            const int gn = block_n + row;
+            if (gn < p.N)
+            {
+                const int base = gn * k_v4_stride + (g << 1);
+                const uvec4 qv0 = qdata_data[base + 0];
+                const uvec4 qv1 = qdata_data[base + 1];
+                f16vec4 t;
+                t = unpack_i8x4_scaled(qv0.x); B_tile[0][row]=t.x; B_tile[1][row]=t.y; B_tile[2][row]=t.z; B_tile[3][row]=t.w;
+                t = unpack_i8x4_scaled(qv0.y); B_tile[4][row]=t.x; B_tile[5][row]=t.y; B_tile[6][row]=t.z; B_tile[7][row]=t.w;
+                t = unpack_i8x4_scaled(qv0.z); B_tile[8][row]=t.x; B_tile[9][row]=t.y; B_tile[10][row]=t.z; B_tile[11][row]=t.w;
+                t = unpack_i8x4_scaled(qv0.w); B_tile[12][row]=t.x; B_tile[13][row]=t.y; B_tile[14][row]=t.z; B_tile[15][row]=t.w;
+                t = unpack_i8x4_scaled(qv1.x); B_tile[16][row]=t.x; B_tile[17][row]=t.y; B_tile[18][row]=t.z; B_tile[19][row]=t.w;
+                t = unpack_i8x4_scaled(qv1.y); B_tile[20][row]=t.x; B_tile[21][row]=t.y; B_tile[22][row]=t.z; B_tile[23][row]=t.w;
+                t = unpack_i8x4_scaled(qv1.z); B_tile[24][row]=t.x; B_tile[25][row]=t.y; B_tile[26][row]=t.z; B_tile[27][row]=t.w;
+                t = unpack_i8x4_scaled(qv1.w); B_tile[28][row]=t.x; B_tile[29][row]=t.y; B_tile[30][row]=t.z; B_tile[31][row]=t.w;
+            }
+            else
+            {
+                for (int k = 0; k < 32; k++)
+                    B_tile[k][row] = float16_t(0.0);
+            }
+        }
+#else
+        for (int i = 0; i < 2; i++)
+        {
+            const int idx = tid + i * 256;
+            const int rb = idx >> 5;
+            const int kl = idx & 31;
+            const int gm0 = block_m + (rb << 2);
+            const int k = k_base + kl;
+            const float sm = smooth_data[k];
+            A_tile[kl][rb] = f16vec4(
+                (gm0 + 0 < p.M) ? float(buffer_ld1(bottom_blob_data, (gm0 + 0) * p.K + k)) * sm : 0.0,
+                (gm0 + 1 < p.M) ? float(buffer_ld1(bottom_blob_data, (gm0 + 1) * p.K + k)) * sm : 0.0,
+                (gm0 + 2 < p.M) ? float(buffer_ld1(bottom_blob_data, (gm0 + 2) * p.K + k)) * sm : 0.0,
+                (gm0 + 3 < p.M) ? float(buffer_ld1(bottom_blob_data, (gm0 + 3) * p.K + k)) * sm : 0.0
+            );
+        }
+        if (tid < 128)
+        {
+            const int gn = block_n + tid;
+            if (gn < p.N)
+            {
+                const int base = gn * k_v4_stride + (g << 1);
+                const uvec4 qv0 = qdata_data[base + 0];
+                const uvec4 qv1 = qdata_data[base + 1];
+                f16vec4 t;
+                t = unpack_i8x4_scaled(qv0.x); B_tile[0][tid]=t.x; B_tile[1][tid]=t.y; B_tile[2][tid]=t.z; B_tile[3][tid]=t.w;
+                t = unpack_i8x4_scaled(qv0.y); B_tile[4][tid]=t.x; B_tile[5][tid]=t.y; B_tile[6][tid]=t.z; B_tile[7][tid]=t.w;
+                t = unpack_i8x4_scaled(qv0.z); B_tile[8][tid]=t.x; B_tile[9][tid]=t.y; B_tile[10][tid]=t.z; B_tile[11][tid]=t.w;
+                t = unpack_i8x4_scaled(qv0.w); B_tile[12][tid]=t.x; B_tile[13][tid]=t.y; B_tile[14][tid]=t.z; B_tile[15][tid]=t.w;
+                t = unpack_i8x4_scaled(qv1.x); B_tile[16][tid]=t.x; B_tile[17][tid]=t.y; B_tile[18][tid]=t.z; B_tile[19][tid]=t.w;
+                t = unpack_i8x4_scaled(qv1.y); B_tile[20][tid]=t.x; B_tile[21][tid]=t.y; B_tile[22][tid]=t.z; B_tile[23][tid]=t.w;
+                t = unpack_i8x4_scaled(qv1.z); B_tile[24][tid]=t.x; B_tile[25][tid]=t.y; B_tile[26][tid]=t.z; B_tile[27][tid]=t.w;
+                t = unpack_i8x4_scaled(qv1.w); B_tile[28][tid]=t.x; B_tile[29][tid]=t.y; B_tile[30][tid]=t.z; B_tile[31][tid]=t.w;
+            }
+            else
+            {
+                for (int k = 0; k < 32; k++)
+                    B_tile[k][tid] = float16_t(0.0);
+            }
+        }
+#endif
+
+        barrier();
+
+        const int n0 = lx << 3;
+        f16vec4 kacc0[4];
+        f16vec4 kacc1[4];
+        for (int i = 0; i < 4; i++)
+        {
+            kacc0[i] = f16vec4(0.0);
+            kacc1[i] = f16vec4(0.0);
+        }
+        for (int k = 0; k < 32; k++)
+        {
+            const f16vec4 a = A_tile[k][ly];
+            const f16vec4 b0 = f16vec4(B_tile[k][n0 + 0], B_tile[k][n0 + 1], B_tile[k][n0 + 2], B_tile[k][n0 + 3]);
+            const f16vec4 b1 = f16vec4(B_tile[k][n0 + 4], B_tile[k][n0 + 5], B_tile[k][n0 + 6], B_tile[k][n0 + 7]);
+            kacc0[0] = fma(f16vec4(a.x), b0, kacc0[0]);
+            kacc1[0] = fma(f16vec4(a.x), b1, kacc1[0]);
+            kacc0[1] = fma(f16vec4(a.y), b0, kacc0[1]);
+            kacc1[1] = fma(f16vec4(a.y), b1, kacc1[1]);
+            kacc0[2] = fma(f16vec4(a.z), b0, kacc0[2]);
+            kacc1[2] = fma(f16vec4(a.z), b1, kacc1[2]);
+            kacc0[3] = fma(f16vec4(a.w), b0, kacc0[3]);
+            kacc1[3] = fma(f16vec4(a.w), b1, kacc1[3]);
+        }
+        for (int i = 0; i < 4; i++)
+        {
+            acc0[i] += vec4(kacc0[i]);
+            acc1[i] += vec4(kacc1[i]);
+        }
+
+        barrier();
+    }
+
+    const int gn0 = block_n + (lx << 3);
+#ifdef QUANT_GEMM_PACK4
+    const int gmb = (block_m >> 2) + ly;
+    const int M4 = p.M >> 2;
+    if (gmb < M4)
+    {
+        if (gn0 + 0 < p.N) { float sw = scales_data[gn0 + 0] * 128.0; buffer_st4(top_blob_data, gmb * p.N + gn0 + 0, afpvec4(acc0[0].x*sw, acc0[1].x*sw, acc0[2].x*sw, acc0[3].x*sw)); }
+        if (gn0 + 1 < p.N) { float sw = scales_data[gn0 + 1] * 128.0; buffer_st4(top_blob_data, gmb * p.N + gn0 + 1, afpvec4(acc0[0].y*sw, acc0[1].y*sw, acc0[2].y*sw, acc0[3].y*sw)); }
+        if (gn0 + 2 < p.N) { float sw = scales_data[gn0 + 2] * 128.0; buffer_st4(top_blob_data, gmb * p.N + gn0 + 2, afpvec4(acc0[0].z*sw, acc0[1].z*sw, acc0[2].z*sw, acc0[3].z*sw)); }
+        if (gn0 + 3 < p.N) { float sw = scales_data[gn0 + 3] * 128.0; buffer_st4(top_blob_data, gmb * p.N + gn0 + 3, afpvec4(acc0[0].w*sw, acc0[1].w*sw, acc0[2].w*sw, acc0[3].w*sw)); }
+        if (gn0 + 4 < p.N) { float sw = scales_data[gn0 + 4] * 128.0; buffer_st4(top_blob_data, gmb * p.N + gn0 + 4, afpvec4(acc1[0].x*sw, acc1[1].x*sw, acc1[2].x*sw, acc1[3].x*sw)); }
+        if (gn0 + 5 < p.N) { float sw = scales_data[gn0 + 5] * 128.0; buffer_st4(top_blob_data, gmb * p.N + gn0 + 5, afpvec4(acc1[0].y*sw, acc1[1].y*sw, acc1[2].y*sw, acc1[3].y*sw)); }
+        if (gn0 + 6 < p.N) { float sw = scales_data[gn0 + 6] * 128.0; buffer_st4(top_blob_data, gmb * p.N + gn0 + 6, afpvec4(acc1[0].z*sw, acc1[1].z*sw, acc1[2].z*sw, acc1[3].z*sw)); }
+        if (gn0 + 7 < p.N) { float sw = scales_data[gn0 + 7] * 128.0; buffer_st4(top_blob_data, gmb * p.N + gn0 + 7, afpvec4(acc1[0].w*sw, acc1[1].w*sw, acc1[2].w*sw, acc1[3].w*sw)); }
+    }
+#else
+    const int gm0 = block_m + (ly << 2);
+    for (int i = 0; i < 4; i++)
+    {
+        const int gm = gm0 + i;
+        if (gm >= p.M)
+            break;
+        if (gn0 + 0 < p.N) buffer_st1(top_blob_data, gm * p.N + gn0 + 0, afp(acc0[i].x * scales_data[gn0 + 0] * 128.0));
+        if (gn0 + 1 < p.N) buffer_st1(top_blob_data, gm * p.N + gn0 + 1, afp(acc0[i].y * scales_data[gn0 + 1] * 128.0));
+        if (gn0 + 2 < p.N) buffer_st1(top_blob_data, gm * p.N + gn0 + 2, afp(acc0[i].z * scales_data[gn0 + 2] * 128.0));
+        if (gn0 + 3 < p.N) buffer_st1(top_blob_data, gm * p.N + gn0 + 3, afp(acc0[i].w * scales_data[gn0 + 3] * 128.0));
+        if (gn0 + 4 < p.N) buffer_st1(top_blob_data, gm * p.N + gn0 + 4, afp(acc1[i].x * scales_data[gn0 + 4] * 128.0));
+        if (gn0 + 5 < p.N) buffer_st1(top_blob_data, gm * p.N + gn0 + 5, afp(acc1[i].y * scales_data[gn0 + 5] * 128.0));
+        if (gn0 + 6 < p.N) buffer_st1(top_blob_data, gm * p.N + gn0 + 6, afp(acc1[i].z * scales_data[gn0 + 6] * 128.0));
+        if (gn0 + 7 < p.N) buffer_st1(top_blob_data, gm * p.N + gn0 + 7, afp(acc1[i].w * scales_data[gn0 + 7] * 128.0));
+    }
+#endif
+}
+)GLSL";
+
 static bool env_w8a8_int8_enabled()
 {
     const char* v = std::getenv("QWEN_W8A8_INT8");
@@ -2178,11 +2681,45 @@ int QuantGemm::create_pipeline(const ncnn::Option& opt)
 
     if (qtype_ == kQTypeQ4_SQ || qtype_ == kQTypeQ8_SQ)
     {
+        // SIMT GPU fallback for SmoothQuant formats on GPUs without INT8 16x16x32 CoopMat (e.g. Apple Silicon / MoltenVK)
+        use_coopmat_ = false;
+        const bool is_w4 = (qtype_ == kQTypeQ4_SQ);
+        const char* simt_src = is_w4 ? k_quant_gemm_q4_sq_simt_shader : k_quant_gemm_q8_sq_simt_shader;
+        int ret = -1;
+        if (vkdev->info.support_fp16_arithmetic())
+        {
+            ret = build_shader(simt_src, false, false, 16, 16, pipeline_);
+            if (ret == 0 && opt.use_packing_layout)
+            {
+                ret = build_shader(simt_src, true, false, 16, 16, pipeline_pack4_);
+                if (ret != 0)
+                {
+                    delete pipeline_;
+                    pipeline_ = nullptr;
+                }
+            }
+        }
+        if (ret == 0)
+        {
+            static bool logged_sq_simt_w4 = false;
+            static bool logged_sq_simt_w8 = false;
+            if (is_w4 && !logged_sq_simt_w4)
+            {
+                logged_sq_simt_w4 = true;
+                fprintf(stderr, "[QuantGemm] Q4_SQ SIMT 64x128x32 FP16-FMA (4x8) ACTIVE (4.26 bpw, fused SmoothQuant)\n");
+            }
+            else if (!is_w4 && !logged_sq_simt_w8)
+            {
+                logged_sq_simt_w8 = true;
+                fprintf(stderr, "[QuantGemm] Q8_SQ SIMT 64x128x32 FP16-FMA (4x8) ACTIVE (fused SmoothQuant)\n");
+            }
+            return 0;
+        }
         static bool logged_cpu_fb = false;
         if (!logged_cpu_fb)
         {
             logged_cpu_fb = true;
-            fprintf(stderr, "[QuantGemm] SmoothQuant qtype=%d requires INT8 16x16x32 CoopMat (unavailable on this GPU); falling back to CPU\n", qtype_);
+            fprintf(stderr, "[QuantGemm] SmoothQuant qtype=%d GPU pipeline unavailable (ret=%d); falling back to CPU\n", qtype_, ret);
         }
         support_vulkan = false;
         return 0;
@@ -2499,6 +3036,39 @@ int QuantGemm::forward(const ncnn::VkMat& bottom_blob, ncnn::VkMat& top_blob, nc
         return 0;
     }
 
+    if (qtype_ == kQTypeQ4_SQ || qtype_ == kQTypeQ8_SQ)
+    {
+        const bool is_w4 = (qtype_ == kQTypeQ4_SQ);
+        std::vector<ncnn::VkMat> bindings(is_w4 ? 6 : 5);
+        bindings[0] = bottom_blob;
+        bindings[1] = top_blob;
+        bindings[2] = qdata_vk_;
+        bindings[3] = scales_vk_;
+        if (is_w4)
+        {
+            bindings[4] = sub_scales_vk_;
+            bindings[5] = smooth_inv_s_vk_;
+        }
+        else
+        {
+            bindings[4] = smooth_inv_s_vk_;
+        }
+
+        std::vector<ncnn::vk_constant_type> constants(4);
+        constants[0].i = M;
+        constants[1].i = N_;
+        constants[2].i = K_;
+        constants[3].i = K_ / group_size_;
+
+        // Workgroup covers 64x128 with local_size 16x16
+        ncnn::VkMat dispatcher;
+        dispatcher.w = ((N_ + 127) / 128) * 16;
+        dispatcher.h = ((M + 63) / 64) * 16;
+        dispatcher.c = 1;
+        cmd.record_pipeline(pipe, bindings, constants, dispatcher);
+        return 0;
+    }
+
     std::vector<ncnn::VkMat> bindings(4);
     bindings[0] = bottom_blob;
     bindings[1] = top_blob;
@@ -2528,6 +3098,13 @@ int QuantGemm::forward(const ncnn::VkMat& bottom_blob, ncnn::VkMat& top_blob, nc
             dispatcher.h = (M + 63) / 64;
             dispatcher.c = 1;
         }
+    }
+    else if (qtype_ == kQTypeQ8_0)
+    {
+        // Workgroup covers 64x128 with local_size 16x16
+        dispatcher.w = ((N_ + 127) / 128) * 16;
+        dispatcher.h = ((M + 63) / 64) * 16;
+        dispatcher.c = 1;
     }
     else
     {
