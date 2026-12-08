@@ -1971,6 +1971,45 @@ int QuantGemm::forward(const ncnn::Mat& bottom_blob, ncnn::Mat& top_blob, const 
                     }
                 }
             }
+            else if (qtype_ == kQTypeQ8_SQ)
+            {
+                const int8_t* b_q = reinterpret_cast<const int8_t*>(qbytes) + (size_t)n * K_;
+                const float row_sc = reinterpret_cast<const float*>(scales_.data)[n];
+                const float* inv_s = smooth_inv_s_.empty() ? nullptr : reinterpret_cast<const float*>(smooth_inv_s_.data);
+                float rsum = 0.f;
+                for (int k = 0; k < K_; k++)
+                {
+                    const float a = inv_s ? (a_row[k] * inv_s[k]) : a_row[k];
+                    rsum += a * (float)b_q[k];
+                }
+                sum = rsum * row_sc;
+            }
+            else if (qtype_ == kQTypeQ4_SQ)
+            {
+                const uint8_t* b_q = qbytes + (size_t)n * (K_ / 2);
+                const uint8_t* b_ss = static_cast<const uint8_t*>(sub_scales_.data) + (size_t)n * groups_per_row;
+                const float row_sc = reinterpret_cast<const float*>(scales_.data)[n];
+                const float* inv_s = smooth_inv_s_.empty() ? nullptr : reinterpret_cast<const float*>(smooth_inv_s_.data);
+                float rsum = 0.f;
+                for (int g = 0; g < groups_per_row; g++)
+                {
+                    const float ss = (float)b_ss[g];
+                    const int abase = g * 32;
+                    const int qbase = g * 16;
+                    float gsum = 0.f;
+                    for (int p = 0; p < 16; p++)
+                    {
+                        const uint8_t packed = b_q[qbase + p];
+                        const float q0 = (float)((int)(packed & 0x0Fu) - 8);
+                        const float q1 = (float)((int)((packed >> 4) & 0x0Fu) - 8);
+                        const float a0 = inv_s ? (a_row[abase + p * 2] * inv_s[abase + p * 2]) : a_row[abase + p * 2];
+                        const float a1 = inv_s ? (a_row[abase + p * 2 + 1] * inv_s[abase + p * 2 + 1]) : a_row[abase + p * 2 + 1];
+                        gsum += a0 * q0 + a1 * q1;
+                    }
+                    rsum += gsum * ss;
+                }
+                sum = rsum * row_sc;
+            }
             else
             {
                 const uint8_t* b_q = qbytes + (size_t)n * (K_ / 4);
@@ -2137,6 +2176,18 @@ int QuantGemm::create_pipeline(const ncnn::Option& opt)
         }
     }
 
+    if (qtype_ == kQTypeQ4_SQ || qtype_ == kQTypeQ8_SQ)
+    {
+        static bool logged_cpu_fb = false;
+        if (!logged_cpu_fb)
+        {
+            logged_cpu_fb = true;
+            fprintf(stderr, "[QuantGemm] SmoothQuant qtype=%d requires INT8 16x16x32 CoopMat (unavailable on this GPU); falling back to CPU\n", qtype_);
+        }
+        support_vulkan = false;
+        return 0;
+    }
+
     auto pick_shader = [&](bool coop) -> const char* {
         if (qtype_ == kQTypeQ8_0)
             return coop ? k_quant_gemm_q8_coopmat_shader : k_quant_gemm_q8_shader;
@@ -2192,10 +2243,13 @@ int QuantGemm::destroy_pipeline(const ncnn::Option& opt)
             dl_opt.use_fp16_storage = false;
             dl_opt.use_fp16_packed = false;
             dl_opt.use_packing_layout = false;
+            ncnn::VkAllocator* staging = vkdev->acquire_staging_allocator();
+            dl_opt.staging_vkallocator = staging;
             ncnn::Mat host_max;
             ncnn::VkCompute cmd(vkdev);
             cmd.record_download(calib_max_vk_, host_max, dl_opt);
             cmd.submit_and_wait();
+            vkdev->reclaim_staging_allocator(staging);
             if (!host_max.empty() && host_max.w == K_)
             {
                 append_calib_record(path, name, K_, reinterpret_cast<const float*>(host_max.data));
