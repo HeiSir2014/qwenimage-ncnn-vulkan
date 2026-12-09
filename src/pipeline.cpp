@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <random>
 #include <cstdio>
 #include <climits>
@@ -25,6 +26,96 @@ namespace {
 using Clock = std::chrono::steady_clock;
 constexpr int kLatentDim = 64;
 constexpr int kTextDim = 4096;
+
+constexpr float kQwenLatentRgb[64][3] = {
+    { -0.0158f, -0.0115f, -0.0174f }, {  0.0030f,  0.0120f,  0.0027f }, {  0.0637f,  0.0470f, -0.0127f }, {  0.0360f,  0.0661f, -0.0030f },
+    {  0.0159f,  0.0181f,  0.0082f }, {  0.0132f,  0.0326f,  0.0169f }, {  0.0191f,  0.0261f,  0.0136f }, { -0.0146f, -0.0276f, -0.0361f },
+    {  0.0187f, -0.0024f, -0.0072f }, { -0.1059f, -0.0090f,  0.0350f }, { -0.0195f, -0.0226f, -0.0138f }, { -0.0295f,  0.0024f, -0.0215f },
+    {  0.0191f, -0.0393f, -0.0001f }, { -0.0144f, -0.0166f, -0.0272f }, {  0.0389f,  0.0430f,  0.0445f }, { -0.0153f, -0.0336f,  0.0031f },
+    {  0.0339f,  0.0122f,  0.0220f }, { -0.0136f, -0.0078f, -0.0120f }, { -0.0340f, -0.0282f, -0.0245f }, { -0.0133f, -0.0176f, -0.0133f },
+    {  0.0109f, -0.0087f,  0.0096f }, { -0.0010f,  0.0044f,  0.0016f }, {  0.0301f,  0.0053f,  0.0361f }, { -0.0281f, -0.0205f, -0.0032f },
+    { -0.0725f,  0.0002f,  0.0160f }, { -0.0036f,  0.0158f,  0.0807f }, {  0.0087f,  0.0040f, -0.0053f }, { -0.0260f,  0.0183f, -0.0077f },
+    { -0.0039f, -0.0035f, -0.0107f }, { -0.0026f,  0.0172f,  0.0237f }, {  0.0088f,  0.0078f,  0.0078f }, { -0.0087f, -0.0310f, -0.0122f },
+    { -0.0027f,  0.0018f,  0.0094f }, { -0.0064f,  0.0292f, -0.0256f }, {  0.0594f,  0.1049f,  0.1180f }, {  0.0103f, -0.0103f, -0.0026f },
+    { -0.0091f,  0.0025f, -0.0015f }, {  0.0178f,  0.0243f,  0.0292f }, { -0.0063f, -0.0012f,  0.0202f }, {  0.0452f,  0.0246f,  0.0143f },
+    {  0.0149f,  0.0270f,  0.0052f }, {  0.1484f,  0.0801f,  0.0804f }, { -0.0120f,  0.0040f,  0.0010f }, {  0.0181f,  0.0051f, -0.0021f },
+    {  0.0132f,  0.0050f,  0.0019f }, {  0.0291f,  0.0020f,  0.0092f }, {  0.0066f, -0.0410f, -0.1314f }, { -0.1153f, -0.0629f, -0.0802f },
+    {  0.0258f,  0.0378f,  0.0298f }, {  0.0375f,  0.1139f,  0.0468f }, { -0.0142f, -0.0126f, -0.0276f }, {  0.0339f,  0.0153f,  0.0138f },
+    {  0.0346f,  0.0211f,  0.0267f }, {  0.0369f, -0.0431f, -0.0993f }, { -0.0052f, -0.0092f,  0.0056f }, { -0.0279f,  0.0410f, -0.0357f },
+    {  0.0036f,  0.0017f, -0.0083f }, { -0.0441f, -0.0367f, -0.0454f }, { -0.0001f, -0.0092f, -0.0001f }, { -0.0222f, -0.0183f, -0.0051f },
+    {  0.0039f,  0.0053f, -0.0184f }, { -0.0094f, -0.0075f, -0.0143f }, { -0.0066f, -0.0088f, -0.0063f }, {  0.0220f,  0.0074f,  0.0100f },
+};
+constexpr float kQwenLatentRgbBias[3] = { -0.1228f, -0.1869f, -0.3083f };
+
+void write_qwen_preview(int step_idx, int total_steps, float sigma_next, const ncnn::Mat& latents,
+    const ncnn::Mat& noise, int latent_w, int latent_h)
+{
+    const char* env = std::getenv("QI_PREVIEW_DIR");
+    if (!env || !env[0])
+        env = std::getenv("NCNN_PREVIEW_DIR");
+    if (!env || !env[0] || latent_w <= 0 || latent_h <= 0 || latents.w != kLatentDim || latents.h < latent_w * latent_h)
+        return;
+    std::error_code ec;
+    std::filesystem::create_directories(env, ec);
+    std::vector<float> low(size_t(latent_w) * latent_h * 3);
+    for (int y = 0; y < latent_h; y++)
+        for (int x = 0; x < latent_w; x++)
+        {
+            const float* xr = latents.row(y * latent_w + x);
+            const float* nr = noise.row(y * latent_w + x);
+            float r = kQwenLatentRgbBias[0], g = kQwenLatentRgbBias[1], b = kQwenLatentRgbBias[2];
+            for (int c = 0; c < kLatentDim; c++)
+            {
+                const float x0 = xr[c] - sigma_next * nr[c];
+                r += x0 * kQwenLatentRgb[c][0];
+                g += x0 * kQwenLatentRgb[c][1];
+                b += x0 * kQwenLatentRgb[c][2];
+            }
+            float* dst = &low[(size_t(y) * latent_w + x) * 3];
+            dst[0] = std::clamp(r * 0.5f + 0.5f, 0.f, 1.f);
+            dst[1] = std::clamp(g * 0.5f + 0.5f, 0.f, 1.f);
+            dst[2] = std::clamp(b * 0.5f + 0.5f, 0.f, 1.f);
+        }
+    constexpr int kScale = 4;
+    QwenRgbImage img;
+    img.width = latent_w * kScale;
+    img.height = latent_h * kScale;
+    img.rgb.resize(size_t(img.width) * img.height * 3);
+    for (int dy = 0; dy < img.height; dy++)
+    {
+        const float sy = std::clamp((dy + 0.5f) / kScale - 0.5f, 0.f, float(latent_h - 1));
+        const int y0 = int(std::floor(sy)), y1 = std::min(y0 + 1, latent_h - 1);
+        const float wy = sy - y0;
+        for (int dx = 0; dx < img.width; dx++)
+        {
+            const float sx = std::clamp((dx + 0.5f) / kScale - 0.5f, 0.f, float(latent_w - 1));
+            const int x0 = int(std::floor(sx)), x1 = std::min(x0 + 1, latent_w - 1);
+            const float wx = sx - x0;
+            const float* c00 = &low[(size_t(y0) * latent_w + x0) * 3];
+            const float* c10 = &low[(size_t(y0) * latent_w + x1) * 3];
+            const float* c01 = &low[(size_t(y1) * latent_w + x0) * 3];
+            const float* c11 = &low[(size_t(y1) * latent_w + x1) * 3];
+            uint8_t* out = &img.rgb[(size_t(dy) * img.width + dx) * 3];
+            for (int ch = 0; ch < 3; ch++)
+            {
+                const float top = c00[ch] + wx * (c10[ch] - c00[ch]);
+                const float bot = c01[ch] + wx * (c11[ch] - c01[ch]);
+                out[ch] = static_cast<uint8_t>(std::lround(std::clamp(top + wy * (bot - top), 0.f, 1.f) * 255.f));
+            }
+        }
+    }
+    char fname[64];
+    std::snprintf(fname, sizeof(fname), "step_%02d.png", step_idx);
+    const auto step_p = std::filesystem::path(env) / fname;
+    const auto tmp_p = std::filesystem::path(env) / "latest.tmp.png";
+    const auto latest_p = std::filesystem::path(env) / "latest.png";
+    if (save_rgb_png(step_p.string(), img))
+    {
+        if (save_rgb_png(tmp_p.string(), img))
+            std::filesystem::rename(tmp_p, latest_p, ec);
+        fprintf(stderr, "[PREVIEW] step=%d/%d path=%s\n", step_idx, total_steps, step_p.string().c_str());
+    }
+}
 
 double ms_since(const Clock::time_point& begin)
 {
@@ -505,6 +596,7 @@ bool QwenImagePipeline::generate(const GenerateRequest& request, GenerateTimings
                 const float dt = sigmas[z + 1] - sigmas[z];
                 for (size_t i = 0; i < (size_t)latents.w * latents.h; i++)
                     latents[i] += dt * noise[i];
+                write_qwen_preview(z + 1, steps, sigmas[z + 1], latents, noise, latent_width, latent_height);
                 if (!dump_prefix.empty())
                 {
                     write_f32(dump_prefix + ".noise_step_" + std::to_string(z) + ".f32", noise);
