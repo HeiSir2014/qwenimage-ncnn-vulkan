@@ -11,6 +11,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstdint>
+#include <cstdlib>
 #include <climits>
 #include <filesystem>
 #include <limits>
@@ -184,16 +185,20 @@ bool select_transformer_memory(RuntimeConfig& config, uint64_t budget, bool sepa
     if (config.use_kvcache_in_host_memory)
     {
         config.kvcache_gpu_layers = 0;
-        // Hybrid GPU+Host prefix KV cache: keep as many leading blocks as fit in remaining
-        // VRAM and spill only the tail blocks to host RAM. Reserve 1280 MiB when resident
-        // sibling modules (vision_encoder ~1.1 GB + vae_encoder ~0.15 GB) remain loaded.
+        const char* kivi_env = std::getenv("QWENIMAGE_KIVI_KV");
+        const bool kivi_enabled = !(kivi_env && kivi_env[0] == '0');
+        // Default to KIVI INT8 KV (Key per-channel + Value per-token) when prefix KV spills
+        // to host (~52% of BF16 bytes). Set QWENIMAGE_KIVI_KV=0 to force raw BF16.
+        const uint64_t effective_prefix = kivi_enabled
+            ? ((prefix_cache * 132ULL + 255ULL) / 256ULL)
+            : prefix_cache;
         const uint64_t hybrid_margin = config.keep_resident
             ? (1280ULL * 1024 * 1024)
             : (512ULL * 1024 * 1024);
         const int blocks = std::max(1, kv_layers);
-        if (separate_host_heap && prefix_cache > 0 && budget > selected + hybrid_margin)
+        if (separate_host_heap && effective_prefix > 0 && budget > selected + hybrid_margin)
         {
-            const uint64_t per_layer = (prefix_cache + blocks - 1) / blocks;
+            const uint64_t per_layer = (effective_prefix + blocks - 1) / blocks;
             if (per_layer > 0)
             {
                 const uint64_t avail = budget - selected - hybrid_margin;
@@ -255,8 +260,8 @@ bool configure_auto_low_vram(RuntimeConfig& config, int width, int height, int p
     const uint64_t mask = std::max(prefix * prefix, target * (prefix + target)) * 2;
     const uint64_t decode_cache = use_prefix_cache ? (both_prefixes + branches * target) * cache_row * 3 / 2 : 0;
     const uint64_t workspace = activations + mask + decode_cache + 384 * mib;
-    // each cfg branch retains one reusable upload allocation when spilling kv
-    const uint64_t upload_cache = use_prefix_cache ? both_prefixes * cache_row : 0;
+    // each cfg branch retains 1-layer BF16 scratch + 2-layer INT8 ping-pong upload buffers
+    const uint64_t upload_cache = use_prefix_cache ? (both_prefixes * cache_row * 2) : 0;
     if (transformer_weights > std::numeric_limits<uint64_t>::max() - workspace - prefix_cache - upload_cache)
         return false;
     const uint64_t estimate = transformer_weights + prefix_cache + workspace;

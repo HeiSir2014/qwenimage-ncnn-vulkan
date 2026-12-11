@@ -96,10 +96,15 @@ private:
         int h = 0;
         int c = 0;
         size_t cstep = 0;
+        bool quantized_int8 = false;
+        bool per_channel = false;
     };
 
     static bool download_cache(const ncnn::VkMat& source, ncnn::Mat& data, CacheLayout& layout, ncnn::VkCompute& cmd, const ncnn::Option& opt);
     static bool upload_cache(const ncnn::Mat& data, const CacheLayout& layout, ncnn::VkMat& cache, ncnn::VkCompute& cmd, const ncnn::Option& opt);
+    bool ensure_kv_int8_pipelines(const ncnn::VulkanDevice* vkdev, const ncnn::Option& opt);
+    bool quantize_cache_vulkan(const ncnn::VkMat& source, bool per_channel, ncnn::VkMat& q_vk, ncnn::VkMat& scale_vk, CacheLayout& layout, ncnn::VkCompute& cmd, ncnn::VkAllocator* alloc);
+    bool dequantize_cache_vulkan(const ncnn::VkMat& q_vk, const ncnn::VkMat& scale_vk, const CacheLayout& layout, ncnn::VkMat& dst_bf16, ncnn::VkCompute& cmd, ncnn::VkAllocator* alloc);
 #endif
 
     struct LayerCache
@@ -107,8 +112,12 @@ private:
         ncnn::Mat key;
         ncnn::Mat value;
 #if NCNN_VULKAN
+        ncnn::Mat key_scale;
+        ncnn::Mat value_scale;
         ncnn::VkMat key_vk;
         ncnn::VkMat value_vk;
+        ncnn::VkMat key_scale_vk;
+        ncnn::VkMat value_scale_vk;
         CacheLayout key_layout;
         CacheLayout value_layout;
 #endif
@@ -159,6 +168,12 @@ private:
 #if NCNN_VULKAN
     std::unique_ptr<ncnn::VkBlobAllocator> prefix_kvcache_vkallocator_;
     std::unique_ptr<ncnn::VkBlobAllocator> decode_kvcache_vkallocator_;
+    std::unique_ptr<ncnn::VkBlobAllocator> prefetch_blob_vkallocator_;
+    std::unique_ptr<ncnn::VkStagingAllocator> prefetch_staging_vkallocator_;
+    std::unique_ptr<ncnn::Pipeline> kv_quant_pipeline_;
+    std::unique_ptr<ncnn::Pipeline> kv_dequant_pipeline_;
+    std::unique_ptr<ncnn::Pipeline> kv_key_quant_pipeline_;
+    std::unique_ptr<ncnn::Pipeline> kv_key_dequant_pipeline_;
     ncnn::VkMat control_before_target_vk_;
     ncnn::VkMat target_cos_vk_;
     ncnn::VkMat target_sin_vk_;

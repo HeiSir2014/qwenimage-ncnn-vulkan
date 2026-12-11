@@ -8,11 +8,17 @@
 #include <cstring>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <mutex>
 #include <string>
 #include <memory>
+#include <thread>
+#include <unordered_map>
 
 #if NCNN_VULKAN
+#include "command.h"
 #include "gpu.h"
+#include "pipeline.h"
 #endif
 
 namespace qwenimage {
@@ -527,6 +533,8 @@ bool QwenTransformer::prepare_prefix(const ncnn::Mat& hidden, const ncnn::Mat& m
 #if NCNN_VULKAN
     prefix_kvcache_vkallocator_.reset();
     decode_kvcache_vkallocator_.reset();
+    prefetch_blob_vkallocator_.reset();
+    prefetch_staging_vkallocator_.reset();
 #endif
 
 #if NCNN_VULKAN
@@ -535,6 +543,11 @@ bool QwenTransformer::prepare_prefix(const ncnn::Mat& hidden, const ncnn::Mat& m
         const ncnn::Net& net = *models_.transformer_blocks;
         prefix_kvcache_vkallocator_.reset(new ncnn::VkBlobAllocator(net.vulkan_device()));
         decode_kvcache_vkallocator_.reset(new ncnn::VkBlobAllocator(net.vulkan_device()));
+        if (config_.use_kvcache_in_host_memory)
+        {
+            prefetch_blob_vkallocator_.reset(new ncnn::VkBlobAllocator(net.vulkan_device()));
+            prefetch_staging_vkallocator_.reset(new ncnn::VkStagingAllocator(net.vulkan_device()));
+        }
         ncnn::VkMat hidden_vk;
         {
             ncnn::VkCompute upload_cmd(net.vulkan_device());
@@ -824,8 +837,10 @@ bool QwenTransformer::prepare_text_to_image(const ncnn::Mat& text, const ncnn::M
 bool QwenTransformer::run_blocks_cpu(ncnn::Mat hidden, const std::array<ncnn::Mat, 4>& modulation, const ncnn::Mat& cos, const ncnn::Mat& sin, const ncnn::Mat& mask, bool prefill, ncnn::Mat& output)
 {
     const int sequence = hidden.h * hidden.elempack;
+    const bool valid_mask = (!prefill && mask.dims == 1 && mask.w == 1 && mask.elempack == 1 && mask.elembits() == 32)
+        || (mask.dims == 2 && mask.h == sequence && mask.elempack == 1 && mask.elembits() == 32);
     if (!valid_hidden(hidden, sequence) || !is_matrix(cos, kRopeDim, sequence) || !is_matrix(sin, kRopeDim, sequence)
-        || mask.dims != 2 || mask.h != sequence || mask.elempack != 1 || mask.elembits() != 32)
+        || !valid_mask)
         return false;
     for (int block = 0; block < kTransformerBlocks; block++)
     {
@@ -910,9 +925,11 @@ bool QwenTransformer::run_control_blocks_cpu(const ncnn::Mat& hidden_input,
                                               ncnn::Mat& output)
 {
     const int sequence = hidden_input.h * hidden_input.elempack;
+    const bool valid_mask = (!prefill && mask.dims == 1 && mask.w == 1 && mask.elempack == 1 && mask.elembits() == 32)
+        || (mask.dims == 2 && mask.h == sequence && mask.elempack == 1 && mask.elembits() == 32);
     if (!control_ready_ || !valid_hidden(hidden_input, sequence) || !valid_hidden(control_before, sequence)
         || !is_matrix(cos, kRopeDim, sequence) || !is_matrix(sin, kRopeDim, sequence)
-        || mask.dims != 2 || mask.h != sequence || mask.elempack != 1 || mask.elembits() != 32)
+        || !valid_mask)
         return false;
     for (int i = 0; i < 4; i++)
         if (!is_matrix(modulation[i], kHiddenDim, sequence))
@@ -1281,13 +1298,466 @@ bool QwenTransformer::upload_cache(const ncnn::Mat& data, const CacheLayout& lay
     return true;
 }
 
+namespace {
+
+const char kKvQuantizeBf16ToInt8Glsl[] = R"glsl(
+#version 450
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer src_blob { uint src_data[]; };
+layout(binding = 1) writeonly buffer dst_q_blob { uint dst_q_data[]; };
+layout(binding = 2) writeonly buffer dst_scale_blob { float dst_scale_data[]; };
+
+layout(push_constant) uniform parameter
+{
+    int w;
+    int h;
+    int c;
+    int cstep_u32;
+} p;
+
+shared float smax[32];
+
+void main()
+{
+    uint tid = gl_LocalInvocationID.x;
+    uint row_h = gl_WorkGroupID.x;
+    uint head_c = gl_WorkGroupID.y;
+    if (int(row_h) >= p.h || int(head_c) >= p.c)
+        return;
+
+    uint w_u32_src = uint(p.w) >> 1u;
+    uint w_u32_dst = uint(p.w) >> 2u;
+    uint src_row_base = head_c * uint(p.cstep_u32) + row_h * w_u32_src;
+    uint row_idx = head_c * uint(p.h) + row_h;
+    uint dst_row_base = row_idx * w_u32_dst;
+
+    float local_max = 0.0;
+    for (uint q = tid; q < w_u32_dst; q += 32u)
+    {
+        uint w0 = src_data[src_row_base + q * 2u];
+        uint w1 = src_data[src_row_base + q * 2u + 1u];
+        float v0 = uintBitsToFloat((w0 & 0xFFFFu) << 16u);
+        float v1 = uintBitsToFloat(w0 & 0xFFFF0000u);
+        float v2 = uintBitsToFloat((w1 & 0xFFFFu) << 16u);
+        float v3 = uintBitsToFloat(w1 & 0xFFFF0000u);
+        local_max = max(local_max, max(max(abs(v0), abs(v1)), max(abs(v2), abs(v3))));
+    }
+    smax[tid] = local_max;
+    barrier();
+    for (uint s = 16u; s > 0u; s >>= 1u)
+    {
+        if (tid < s)
+            smax[tid] = max(smax[tid], smax[tid + s]);
+        barrier();
+    }
+
+    float row_max = smax[0];
+    float scale = row_max * (1.0 / 127.0);
+    float inv_scale = (row_max > 0.0) ? (127.0 / row_max) : 0.0;
+    if (tid == 0u)
+        dst_scale_data[row_idx] = scale;
+
+    for (uint q = tid; q < w_u32_dst; q += 32u)
+    {
+        uint w0 = src_data[src_row_base + q * 2u];
+        uint w1 = src_data[src_row_base + q * 2u + 1u];
+        float v0 = uintBitsToFloat((w0 & 0xFFFFu) << 16u);
+        float v1 = uintBitsToFloat(w0 & 0xFFFF0000u);
+        float v2 = uintBitsToFloat((w1 & 0xFFFFu) << 16u);
+        float v3 = uintBitsToFloat(w1 & 0xFFFF0000u);
+        int q0 = clamp(int(roundEven(v0 * inv_scale)), -127, 127);
+        int q1 = clamp(int(roundEven(v1 * inv_scale)), -127, 127);
+        int q2 = clamp(int(roundEven(v2 * inv_scale)), -127, 127);
+        int q3 = clamp(int(roundEven(v3 * inv_scale)), -127, 127);
+        uint packed = (uint(q0) & 0xFFu)
+                    | ((uint(q1) & 0xFFu) << 8u)
+                    | ((uint(q2) & 0xFFu) << 16u)
+                    | ((uint(q3) & 0xFFu) << 24u);
+        dst_q_data[dst_row_base + q] = packed;
+    }
+}
+)glsl";
+
+const char kKvDequantizeInt8ToBf16Glsl[] = R"glsl(
+#version 450
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer src_q_blob { uint src_q_data[]; };
+layout(binding = 1) readonly buffer src_scale_blob { float src_scale_data[]; };
+layout(binding = 2) writeonly buffer dst_blob { uint dst_data[]; };
+
+layout(push_constant) uniform parameter
+{
+    int w;
+    int h;
+    int c;
+    int cstep_u32;
+} p;
+
+uint float_to_bf16(float f)
+{
+    uint u = floatBitsToUint(f);
+    uint rounding_bias = 0x7FFFu + ((u >> 16u) & 1u);
+    return (u + rounding_bias) >> 16u;
+}
+
+void main()
+{
+    uint tid = gl_LocalInvocationID.x;
+    uint row_h = gl_WorkGroupID.x;
+    uint head_c = gl_WorkGroupID.y;
+    if (int(row_h) >= p.h || int(head_c) >= p.c)
+        return;
+
+    uint w_u32_dst = uint(p.w) >> 1u;
+    uint w_u32_src = uint(p.w) >> 2u;
+    uint row_idx = head_c * uint(p.h) + row_h;
+    uint src_row_base = row_idx * w_u32_src;
+    uint dst_row_base = head_c * uint(p.cstep_u32) + row_h * w_u32_dst;
+
+    float scale = src_scale_data[row_idx];
+    for (uint q = tid; q < w_u32_src; q += 32u)
+    {
+        uint packed = src_q_data[src_row_base + q];
+        float v0 = float(bitfieldExtract(int(packed), 0, 8)) * scale;
+        float v1 = float(bitfieldExtract(int(packed), 8, 8)) * scale;
+        float v2 = float(bitfieldExtract(int(packed), 16, 8)) * scale;
+        float v3 = float(bitfieldExtract(int(packed), 24, 8)) * scale;
+        dst_data[dst_row_base + q * 2u] = float_to_bf16(v0) | (float_to_bf16(v1) << 16u);
+        dst_data[dst_row_base + q * 2u + 1u] = float_to_bf16(v2) | (float_to_bf16(v3) << 16u);
+    }
+}
+)glsl";
+
+const char kKvKeyQuantizePerChannelGlsl[] = R"glsl(
+#version 450
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer src_blob { uint src_data[]; };
+layout(binding = 1) writeonly buffer dst_q_blob { uint dst_q_data[]; };
+layout(binding = 2) writeonly buffer dst_scale_blob { float dst_scale_data[]; };
+
+layout(push_constant) uniform parameter
+{
+    int w;
+    int h;
+    int c;
+    int cstep_u32;
+} p;
+
+shared vec4 smax[64];
+
+void main()
+{
+    uint tid = gl_LocalInvocationID.x;
+    uint d_quad = gl_WorkGroupID.x;
+    uint head_c = gl_WorkGroupID.y;
+    uint w_u32_src = uint(p.w) >> 1u;
+    uint w_u32_dst = uint(p.w) >> 2u;
+    if (d_quad >= w_u32_dst || int(head_c) >= p.c)
+        return;
+
+    uint head_src_base = head_c * uint(p.cstep_u32);
+    vec4 local_max = vec4(0.0);
+    for (uint row_h = tid; row_h < uint(p.h); row_h += 64u)
+    {
+        uint off = head_src_base + row_h * w_u32_src + d_quad * 2u;
+        uint w0 = src_data[off];
+        uint w1 = src_data[off + 1u];
+        vec4 v = vec4(
+            uintBitsToFloat((w0 & 0xFFFFu) << 16u),
+            uintBitsToFloat(w0 & 0xFFFF0000u),
+            uintBitsToFloat((w1 & 0xFFFFu) << 16u),
+            uintBitsToFloat(w1 & 0xFFFF0000u)
+        );
+        local_max = max(local_max, abs(v));
+    }
+    smax[tid] = local_max;
+    barrier();
+    for (uint s = 32u; s > 0u; s >>= 1u)
+    {
+        if (tid < s)
+            smax[tid] = max(smax[tid], smax[tid + s]);
+        barrier();
+    }
+
+    vec4 ch_max = smax[0];
+    vec4 scale = ch_max * (1.0 / 127.0);
+    vec4 inv_scale = vec4(
+        ch_max.x > 0.0 ? (127.0 / ch_max.x) : 0.0,
+        ch_max.y > 0.0 ? (127.0 / ch_max.y) : 0.0,
+        ch_max.z > 0.0 ? (127.0 / ch_max.z) : 0.0,
+        ch_max.w > 0.0 ? (127.0 / ch_max.w) : 0.0
+    );
+    if (tid == 0u)
+    {
+        uint sbase = head_c * uint(p.w) + d_quad * 4u;
+        dst_scale_data[sbase + 0u] = scale.x;
+        dst_scale_data[sbase + 1u] = scale.y;
+        dst_scale_data[sbase + 2u] = scale.z;
+        dst_scale_data[sbase + 3u] = scale.w;
+    }
+
+    for (uint row_h = tid; row_h < uint(p.h); row_h += 64u)
+    {
+        uint off = head_src_base + row_h * w_u32_src + d_quad * 2u;
+        uint w0 = src_data[off];
+        uint w1 = src_data[off + 1u];
+        float v0 = uintBitsToFloat((w0 & 0xFFFFu) << 16u);
+        float v1 = uintBitsToFloat(w0 & 0xFFFF0000u);
+        float v2 = uintBitsToFloat((w1 & 0xFFFFu) << 16u);
+        float v3 = uintBitsToFloat(w1 & 0xFFFF0000u);
+        int q0 = clamp(int(roundEven(v0 * inv_scale.x)), -127, 127);
+        int q1 = clamp(int(roundEven(v1 * inv_scale.y)), -127, 127);
+        int q2 = clamp(int(roundEven(v2 * inv_scale.z)), -127, 127);
+        int q3 = clamp(int(roundEven(v3 * inv_scale.w)), -127, 127);
+        uint packed = (uint(q0) & 0xFFu)
+                    | ((uint(q1) & 0xFFu) << 8u)
+                    | ((uint(q2) & 0xFFu) << 16u)
+                    | ((uint(q3) & 0xFFu) << 24u);
+        uint row_idx = head_c * uint(p.h) + row_h;
+        dst_q_data[row_idx * w_u32_dst + d_quad] = packed;
+    }
+}
+)glsl";
+
+const char kKvKeyDequantizePerChannelGlsl[] = R"glsl(
+#version 450
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer src_q_blob { uint src_q_data[]; };
+layout(binding = 1) readonly buffer src_scale_blob { float src_scale_data[]; };
+layout(binding = 2) writeonly buffer dst_blob { uint dst_data[]; };
+
+layout(push_constant) uniform parameter
+{
+    int w;
+    int h;
+    int c;
+    int cstep_u32;
+} p;
+
+uint float_to_bf16(float f)
+{
+    uint u = floatBitsToUint(f);
+    uint rounding_bias = 0x7FFFu + ((u >> 16u) & 1u);
+    return (u + rounding_bias) >> 16u;
+}
+
+void main()
+{
+    uint tid = gl_LocalInvocationID.x;
+    uint row_h = gl_WorkGroupID.x;
+    uint head_c = gl_WorkGroupID.y;
+    if (int(row_h) >= p.h || int(head_c) >= p.c)
+        return;
+
+    uint w_u32_dst = uint(p.w) >> 1u;
+    uint w_u32_src = uint(p.w) >> 2u;
+    uint row_idx = head_c * uint(p.h) + row_h;
+    uint src_row_base = row_idx * w_u32_src;
+    uint dst_row_base = head_c * uint(p.cstep_u32) + row_h * w_u32_dst;
+    uint head_sbase = head_c * uint(p.w);
+
+    for (uint q = tid; q < w_u32_src; q += 32u)
+    {
+        uint packed = src_q_data[src_row_base + q];
+        uint sbase = head_sbase + q * 4u;
+        float v0 = float(bitfieldExtract(int(packed), 0, 8)) * src_scale_data[sbase + 0u];
+        float v1 = float(bitfieldExtract(int(packed), 8, 8)) * src_scale_data[sbase + 1u];
+        float v2 = float(bitfieldExtract(int(packed), 16, 8)) * src_scale_data[sbase + 2u];
+        float v3 = float(bitfieldExtract(int(packed), 24, 8)) * src_scale_data[sbase + 3u];
+        dst_data[dst_row_base + q * 2u] = float_to_bf16(v0) | (float_to_bf16(v1) << 16u);
+        dst_data[dst_row_base + q * 2u + 1u] = float_to_bf16(v2) | (float_to_bf16(v3) << 16u);
+    }
+}
+)glsl";
+
+const std::vector<uint32_t>* get_kv_spirv(int tag, const char* glsl, const ncnn::Option& opt)
+{
+    static std::mutex mu;
+    static std::unordered_map<int, std::vector<uint32_t>> cache;
+    std::lock_guard<std::mutex> lock(mu);
+    auto it = cache.find(tag);
+    if (it != cache.end())
+        return &it->second;
+    std::vector<uint32_t> spirv;
+    ncnn::Option compile_opt = opt;
+    compile_opt.use_fp16_storage = false;
+    compile_opt.use_fp16_packed = false;
+    compile_opt.use_fp16_arithmetic = false;
+    compile_opt.use_bf16_storage = false;
+    compile_opt.use_bf16_packed = false;
+    if (ncnn::compile_spirv_module(glsl, compile_opt, spirv) != 0)
+        return nullptr;
+    return &cache.emplace(tag, std::move(spirv)).first->second;
+}
+
+bool download_vk_1d(const ncnn::VkMat& src, ncnn::Mat& dst, ncnn::VkCompute& cmd, const ncnn::Option& opt)
+{
+    if (src.empty() || src.dims != 1)
+        return false;
+    if (src.allocator->mappable)
+    {
+        if (!src.data->mapped_ptr)
+            return false;
+        cmd.record_clone(src, dst, opt);
+    }
+    else
+    {
+        if (!opt.staging_vkallocator || !opt.staging_vkallocator->mappable)
+            return false;
+        ncnn::Option staging_opt = opt;
+        staging_opt.blob_vkallocator = opt.staging_vkallocator;
+        ncnn::VkMat staging;
+        cmd.record_clone(src, staging, staging_opt);
+        if (staging.empty() || !staging.data->mapped_ptr)
+            return false;
+        cmd.record_clone(staging, dst, opt);
+    }
+    return !dst.empty();
+}
+
+} // namespace
+
+bool QwenTransformer::ensure_kv_int8_pipelines(const ncnn::VulkanDevice* vkdev, const ncnn::Option& opt)
+{
+    if (!vkdev)
+        return false;
+    if (kv_quant_pipeline_ && kv_dequant_pipeline_ && kv_key_quant_pipeline_ && kv_key_dequant_pipeline_)
+        return true;
+
+    const std::vector<uint32_t>* q_spirv = get_kv_spirv(1, kKvQuantizeBf16ToInt8Glsl, opt);
+    const std::vector<uint32_t>* dq_spirv = get_kv_spirv(2, kKvDequantizeInt8ToBf16Glsl, opt);
+    const std::vector<uint32_t>* kq_spirv = get_kv_spirv(3, kKvKeyQuantizePerChannelGlsl, opt);
+    const std::vector<uint32_t>* kdq_spirv = get_kv_spirv(4, kKvKeyDequantizePerChannelGlsl, opt);
+    if (!q_spirv || !dq_spirv || !kq_spirv || !kdq_spirv)
+        return false;
+
+    std::vector<ncnn::vk_specialization_type> specs;
+    std::unique_ptr<ncnn::Pipeline> qp(new ncnn::Pipeline(vkdev));
+    qp->set_local_size_xyz(32, 1, 1);
+    if (qp->create(q_spirv->data(), q_spirv->size() * sizeof(uint32_t), specs) != 0)
+        return false;
+
+    std::unique_ptr<ncnn::Pipeline> dqp(new ncnn::Pipeline(vkdev));
+    dqp->set_local_size_xyz(32, 1, 1);
+    if (dqp->create(dq_spirv->data(), dq_spirv->size() * sizeof(uint32_t), specs) != 0)
+        return false;
+
+    std::unique_ptr<ncnn::Pipeline> kqp(new ncnn::Pipeline(vkdev));
+    kqp->set_local_size_xyz(64, 1, 1);
+    if (kqp->create(kq_spirv->data(), kq_spirv->size() * sizeof(uint32_t), specs) != 0)
+        return false;
+
+    std::unique_ptr<ncnn::Pipeline> kdqp(new ncnn::Pipeline(vkdev));
+    kdqp->set_local_size_xyz(32, 1, 1);
+    if (kdqp->create(kdq_spirv->data(), kdq_spirv->size() * sizeof(uint32_t), specs) != 0)
+        return false;
+
+    kv_quant_pipeline_ = std::move(qp);
+    kv_dequant_pipeline_ = std::move(dqp);
+    kv_key_quant_pipeline_ = std::move(kqp);
+    kv_key_dequant_pipeline_ = std::move(kdqp);
+    return true;
+}
+
+bool QwenTransformer::quantize_cache_vulkan(const ncnn::VkMat& source, bool per_channel, ncnn::VkMat& q_vk, ncnn::VkMat& scale_vk, CacheLayout& layout, ncnn::VkCompute& cmd, ncnn::VkAllocator* alloc)
+{
+    const ncnn::Pipeline* pipe = per_channel ? kv_key_quant_pipeline_.get() : kv_quant_pipeline_.get();
+    if (!pipe || !alloc || source.empty() || source.dims != 3 || source.n != 1
+        || source.offset != 0 || source.elempack != 1 || source.elemsize != 2
+        || (source.w % 4) != 0 || (source.cstep % 2) != 0)
+        return false;
+
+    layout.w = source.w;
+    layout.h = source.h;
+    layout.c = source.c;
+    layout.cstep = source.cstep;
+    layout.quantized_int8 = true;
+    layout.per_channel = per_channel;
+
+    const size_t total_rows = (size_t)source.h * (size_t)source.c;
+    const size_t q_u32_count = total_rows * (size_t)(source.w / 4);
+    const size_t scale_count = per_channel ? ((size_t)source.c * (size_t)source.w) : total_rows;
+    if (q_u32_count > (size_t)INT_MAX || scale_count > (size_t)INT_MAX)
+        return false;
+
+    q_vk.create((int)q_u32_count, (size_t)4u, 1, alloc);
+    scale_vk.create((int)scale_count, (size_t)4u, 1, alloc);
+    if (q_vk.empty() || scale_vk.empty())
+        return false;
+
+    std::vector<ncnn::VkMat> bindings(3);
+    bindings[0] = source;
+    bindings[1] = q_vk;
+    bindings[2] = scale_vk;
+
+    std::vector<ncnn::vk_constant_type> constants(4);
+    constants[0].i = source.w;
+    constants[1].i = source.h;
+    constants[2].i = source.c;
+    constants[3].i = (int)(source.cstep / 2);
+
+    ncnn::VkMat dispatcher;
+    if (per_channel)
+    {
+        dispatcher.w = (source.w / 4) * 64;
+        dispatcher.h = source.c;
+        dispatcher.c = 1;
+    }
+    else
+    {
+        dispatcher.w = source.h * 32;
+        dispatcher.h = source.c;
+        dispatcher.c = 1;
+    }
+
+    cmd.record_pipeline(pipe, bindings, constants, dispatcher);
+    return true;
+}
+
+bool QwenTransformer::dequantize_cache_vulkan(const ncnn::VkMat& q_vk, const ncnn::VkMat& scale_vk, const CacheLayout& layout, ncnn::VkMat& dst_bf16, ncnn::VkCompute& cmd, ncnn::VkAllocator* alloc)
+{
+    const ncnn::Pipeline* pipe = layout.per_channel ? kv_key_dequant_pipeline_.get() : kv_dequant_pipeline_.get();
+    if (!pipe || !alloc || !layout.quantized_int8 || q_vk.empty() || scale_vk.empty()
+        || layout.w <= 0 || layout.h <= 0 || layout.c <= 0 || (layout.w % 4) != 0)
+        return false;
+
+    dst_bf16.create(layout.w, layout.h, layout.c, (size_t)2u, 1, alloc);
+    if (dst_bf16.empty() || (dst_bf16.cstep % 2) != 0)
+        return false;
+
+    std::vector<ncnn::VkMat> bindings(3);
+    bindings[0] = q_vk;
+    bindings[1] = scale_vk;
+    bindings[2] = dst_bf16;
+
+    std::vector<ncnn::vk_constant_type> constants(4);
+    constants[0].i = layout.w;
+    constants[1].i = layout.h;
+    constants[2].i = layout.c;
+    constants[3].i = (int)(dst_bf16.cstep / 2);
+
+    ncnn::VkMat dispatcher;
+    dispatcher.w = layout.h * 32;
+    dispatcher.h = layout.c;
+    dispatcher.c = 1;
+
+    cmd.record_pipeline(pipe, bindings, constants, dispatcher);
+    return true;
+}
+
 bool QwenTransformer::run_blocks_vulkan(ncnn::VkMat hidden, const std::array<ncnn::Mat, 4>& modulation, const ncnn::Mat& cos, const ncnn::Mat& sin, const ncnn::Mat& mask, bool prefill, ncnn::VkMat& output)
 {
     const ncnn::Net& net = *models_.transformer_blocks;
     const int sequence = hidden.h * hidden.elempack;
+    const bool valid_mask = (!prefill && mask.dims == 1 && mask.w == 1 && mask.elempack == 1 && mask.elembits() == 32)
+        || (mask.dims == 2 && mask.h == sequence && mask.elempack == 1 && mask.elembits() == 32);
     if (hidden.empty() || hidden.dims != 2 || hidden.w != kHiddenDim || sequence <= 0
         || !is_matrix(cos, kRopeDim, sequence) || !is_matrix(sin, kRopeDim, sequence)
-        || mask.dims != 2 || mask.h != sequence || mask.elempack != 1 || mask.elembits() != 32)
+        || !valid_mask)
         return false;
 
     std::array<ncnn::VkMat, 4> modulation_vk;
@@ -1304,17 +1774,36 @@ bool QwenTransformer::run_blocks_vulkan(ncnn::VkMat hidden, const std::array<ncn
             if (modulation_vk[i].empty())
                 return false;
         }
-        upload_cmd.record_upload(cos, cos_vk, net.opt);
-        upload_cmd.record_upload(sin, sin_vk, net.opt);
-        // sdpa consumes pack1 masks; avoid retaining a second packed copy
-        ncnn::Mat mask_storage;
-        if (!cast_mask_to_storage(mask, mask_storage, net.opt))
-            return false;
-        if (mask_storage.empty())
-            return false;
-        upload_cmd.record_clone(mask_storage, mask_vk, net.opt);
+        // Reuse static target RoPE & attention mask across all denoising steps instead of
+        // re-casting 788 MB FP32 -> 394 MB BF16 and re-uploading over PCIe every step.
+        const bool reuse_target_static = !prefill && !target_cos_vk_.empty()
+            && !target_sin_vk_.empty() && !target_mask_vk_.empty();
+        if (reuse_target_static)
+        {
+            cos_vk = target_cos_vk_;
+            sin_vk = target_sin_vk_;
+            mask_vk = target_mask_vk_;
+        }
+        else
+        {
+            upload_cmd.record_upload(cos, cos_vk, net.opt);
+            upload_cmd.record_upload(sin, sin_vk, net.opt);
+            // sdpa consumes pack1 masks; avoid retaining a second packed copy
+            ncnn::Mat mask_storage;
+            if (!cast_mask_to_storage(mask, mask_storage, net.opt))
+                return false;
+            if (mask_storage.empty())
+                return false;
+            upload_cmd.record_clone(mask_storage, mask_vk, net.opt);
+        }
         if (cos_vk.empty() || sin_vk.empty() || mask_vk.empty() || upload_cmd.submit_and_wait() != 0)
             return false;
+        if (!prefill && !reuse_target_static)
+        {
+            target_cos_vk_ = cos_vk;
+            target_sin_vk_ = sin_vk;
+            target_mask_vk_ = mask_vk;
+        }
     }
     // release large prefill transfer buffers before retaining host kv caches
     if (prefill && config_.use_kvcache_in_host_memory && net.opt.staging_vkallocator)
@@ -1324,14 +1813,127 @@ bool QwenTransformer::run_blocks_vulkan(ncnn::VkMat hidden, const std::array<ncn
     cache_opt.blob_allocator = prefix_kvcache_allocator_.get();
     cache_opt.blob_vkallocator = prefix_kvcache_vkallocator_.get();
 
+    // Default to KIVI-style INT8 KV (Key per-channel, Value per-token) on native BF16-storage
+    // GPUs whenever prefix KV exceeds VRAM, paired with async Transfer Queue double-buffered
+    // prefetch. Set QWENIMAGE_KIVI_KV=0 to force raw BF16 KV.
+    const char* kivi_env = std::getenv("QWENIMAGE_KIVI_KV");
+    const bool use_int8_kv = config_.use_kvcache_in_host_memory
+        && !(kivi_env && kivi_env[0] == '0')
+        && net.opt.use_bf16_storage
+        && ensure_kv_int8_pipelines(net.vulkan_device(), net.opt);
+
+    auto is_layer_in_host = [&](int blk) {
+        return config_.use_kvcache_in_host_memory
+            && (config_.kvcache_gpu_layers < 0 || blk >= config_.kvcache_gpu_layers);
+    };
+
+    // Async double-buffered prefetch state for host-spilled KV layers during decode.
+    // Uploads block+1's compact INT8 (or BF16) KV on the GPU Transfer Queue while the
+    // main thread executes block's Compute Queue work.
+    struct PrefetchSlot
+    {
+        int block = -1;
+        bool ok = false;
+        ncnn::VkMat key_q_vk;
+        ncnn::VkMat key_scale_vk;
+        ncnn::VkMat value_q_vk;
+        ncnn::VkMat value_scale_vk;
+        std::thread worker;
+
+        void join()
+        {
+            if (worker.joinable())
+                worker.join();
+        }
+        ~PrefetchSlot() { join(); }
+    };
+
+    ncnn::Option prefetch_opt = net.opt;
+    prefetch_opt.use_fp16_storage = false;
+    prefetch_opt.use_fp16_packed = false;
+    prefetch_opt.use_fp16_arithmetic = false;
+    prefetch_opt.use_bf16_storage = false;
+    prefetch_opt.use_bf16_packed = false;
+    prefetch_opt.blob_vkallocator = prefetch_blob_vkallocator_ ? prefetch_blob_vkallocator_.get() : prefix_kvcache_vkallocator_.get();
+    prefetch_opt.staging_vkallocator = prefetch_staging_vkallocator_ ? prefetch_staging_vkallocator_.get() : net.opt.staging_vkallocator;
+
+    auto start_prefetch = [&](PrefetchSlot& slot, int blk) {
+        slot.join();
+        slot.block = blk;
+        slot.ok = false;
+        slot.key_q_vk.release();
+        slot.key_scale_vk.release();
+        slot.value_q_vk.release();
+        slot.value_scale_vk.release();
+        if (blk < 0 || blk >= kTransformerBlocks || !is_layer_in_host(blk))
+            return;
+        const LayerCache& src = prefix_cache_[blk];
+        const bool is_q = src.key_layout.quantized_int8 && src.value_layout.quantized_int8;
+        if (!is_q && (src.key.empty() || src.value.empty()))
+            return;
+        const ncnn::VulkanDevice* vkdev = net.vulkan_device();
+        slot.worker = std::thread([vkdev, &src, &slot, prefetch_opt, is_q]() {
+            ncnn::VkTransfer xfer(vkdev);
+            if (is_q)
+            {
+                xfer.record_upload(src.key, slot.key_q_vk, prefetch_opt, true);
+                xfer.record_upload(src.key_scale, slot.key_scale_vk, prefetch_opt, true);
+                xfer.record_upload(src.value, slot.value_q_vk, prefetch_opt, true);
+                xfer.record_upload(src.value_scale, slot.value_scale_vk, prefetch_opt, true);
+                slot.ok = (xfer.submit_and_wait() == 0)
+                    && !slot.key_q_vk.empty() && !slot.key_scale_vk.empty()
+                    && !slot.value_q_vk.empty() && !slot.value_scale_vk.empty();
+            }
+            else
+            {
+                xfer.record_upload(src.key, slot.key_q_vk, prefetch_opt, true);
+                xfer.record_upload(src.value, slot.value_q_vk, prefetch_opt, true);
+                slot.ok = (xfer.submit_and_wait() == 0)
+                    && !slot.key_q_vk.empty() && !slot.value_q_vk.empty();
+                if (slot.ok)
+                {
+                    slot.key_q_vk.dims = 3;
+                    slot.key_q_vk.w = src.key_layout.w;
+                    slot.key_q_vk.h = src.key_layout.h;
+                    slot.key_q_vk.d = 1;
+                    slot.key_q_vk.c = src.key_layout.c;
+                    slot.key_q_vk.cstep = src.key_layout.cstep;
+                    slot.value_q_vk.dims = 3;
+                    slot.value_q_vk.w = src.value_layout.w;
+                    slot.value_q_vk.h = src.value_layout.h;
+                    slot.value_q_vk.d = 1;
+                    slot.value_q_vk.c = src.value_layout.c;
+                    slot.value_q_vk.cstep = src.value_layout.cstep;
+                }
+            }
+        });
+    };
+
+    PrefetchSlot prefetch_slots[2];
+    int cur_slot = 0;
+    if (!prefill && config_.use_kvcache_in_host_memory)
+    {
+        for (int b = 0; b < kTransformerBlocks; b++)
+        {
+            if (is_layer_in_host(b))
+            {
+                start_prefetch(prefetch_slots[cur_slot], b);
+                break;
+            }
+        }
+    }
+
     // release each block's temporary activations after its command completes
     for (int block = 0; block < kTransformerBlocks; block++)
     {
         const BlockBlobs& b = block_blobs_[block];
         LayerCache& cache = prefix_cache_[block];
+        const bool layer_in_host = is_layer_in_host(block);
         ncnn::VkCompute cmd(net.vulkan_device());
         ncnn::Extractor ex = net.create_extractor();
-        ex.set_kvcache_vkallocator(prefill ? prefix_kvcache_vkallocator_.get() : decode_kvcache_vkallocator_.get());
+        // Under INT8 prefix KV, prefill's BF16 KV output is transient (quantized immediately),
+        // so allocate it from decode_kvcache_vkallocator_ for single-layer slab reuse.
+        ex.set_kvcache_vkallocator((prefill && !use_int8_kv) ? prefix_kvcache_vkallocator_.get() : decode_kvcache_vkallocator_.get());
         ex.set_kvcache_max_seqlen_hint(prefill ? prefix_tokens_ : prefix_tokens_ + image_tokens_);
         if (ex.input(b.residual, hidden) != 0 || ex.input(b.normalized, hidden) != 0)
             return false;
@@ -1341,16 +1943,65 @@ bool QwenTransformer::run_blocks_vulkan(ncnn::VkMat hidden, const std::array<ncn
         if (ex.input(b.cos_q, cos_vk) != 0 || ex.input(b.cos_k, cos_vk) != 0 || ex.input(b.sin_q, sin_vk) != 0 || ex.input(b.sin_k, sin_vk) != 0 || ex.input(b.mask, mask_vk) != 0)
             return false;
 
-        const bool layer_in_host = config_.use_kvcache_in_host_memory
-            && (config_.kvcache_gpu_layers < 0 || block >= config_.kvcache_gpu_layers);
         ncnn::VkMat key_cache;
         ncnn::VkMat value_cache;
+        // Keep prefetched INT8 buffers alive until cmd.submit_and_wait() finishes.
+        ncnn::VkMat hold_kq, hold_ks, hold_vq, hold_vs;
         if (!prefill)
         {
-            if (layer_in_host)
+            if (cache.key_layout.quantized_int8 && cache.value_layout.quantized_int8)
             {
-                if (!upload_cache(cache.key, cache.key_layout, key_cache, cmd, cache_opt) || !upload_cache(cache.value, cache.value_layout, value_cache, cmd, cache_opt))
+                if (layer_in_host)
+                {
+                    PrefetchSlot& ready = prefetch_slots[cur_slot];
+                    if (ready.block != block)
+                        start_prefetch(ready, block);
+                    ready.join();
+                    if (!ready.ok)
+                        return false;
+                    hold_kq = ready.key_q_vk;
+                    hold_ks = ready.key_scale_vk;
+                    hold_vq = ready.value_q_vk;
+                    hold_vs = ready.value_scale_vk;
+                    ready.key_q_vk.release();
+                    ready.key_scale_vk.release();
+                    ready.value_q_vk.release();
+                    ready.value_scale_vk.release();
+                    ready.block = -1;
+
+                    // Kick off async transfer for the next host-spilled layer into the ping-pong slot
+                    cur_slot ^= 1;
+                    if (block + 1 < kTransformerBlocks && is_layer_in_host(block + 1))
+                        start_prefetch(prefetch_slots[cur_slot], block + 1);
+
+                    if (!dequantize_cache_vulkan(hold_kq, hold_ks, cache.key_layout, key_cache, cmd, decode_kvcache_vkallocator_.get())
+                        || !dequantize_cache_vulkan(hold_vq, hold_vs, cache.value_layout, value_cache, cmd, decode_kvcache_vkallocator_.get()))
+                        return false;
+                }
+                else
+                {
+                    if (!dequantize_cache_vulkan(cache.key_vk, cache.key_scale_vk, cache.key_layout, key_cache, cmd, decode_kvcache_vkallocator_.get())
+                        || !dequantize_cache_vulkan(cache.value_vk, cache.value_scale_vk, cache.value_layout, value_cache, cmd, decode_kvcache_vkallocator_.get()))
+                        return false;
+                }
+            }
+            else if (layer_in_host)
+            {
+                PrefetchSlot& ready = prefetch_slots[cur_slot];
+                if (ready.block != block)
+                    start_prefetch(ready, block);
+                ready.join();
+                if (!ready.ok)
                     return false;
+                key_cache = ready.key_q_vk;
+                value_cache = ready.value_q_vk;
+                ready.key_q_vk.release();
+                ready.value_q_vk.release();
+                ready.block = -1;
+
+                cur_slot ^= 1;
+                if (block + 1 < kTransformerBlocks && is_layer_in_host(block + 1))
+                    start_prefetch(prefetch_slots[cur_slot], block + 1);
             }
             else
             {
@@ -1367,7 +2018,31 @@ bool QwenTransformer::run_blocks_vulkan(ncnn::VkMat hidden, const std::array<ncn
         {
             if (ex.extract(b.cache_k_out, key_cache, cmd) != 0 || ex.extract(b.cache_v_out, value_cache, cmd) != 0 || key_cache.empty() || value_cache.empty() || key_cache.h != prefix_tokens_ || value_cache.h != prefix_tokens_)
                 return false;
-            if (layer_in_host)
+            if (use_int8_kv)
+            {
+                ncnn::VkAllocator* q_alloc = layer_in_host ? decode_kvcache_vkallocator_.get() : prefix_kvcache_vkallocator_.get();
+                ncnn::VkMat kq_vk, ks_vk, vq_vk, vs_vk;
+                // KIVI standard: Key per-channel (immune to channel outliers), Value per-token.
+                if (!quantize_cache_vulkan(key_cache, true, kq_vk, ks_vk, cache.key_layout, cmd, q_alloc)
+                    || !quantize_cache_vulkan(value_cache, false, vq_vk, vs_vk, cache.value_layout, cmd, q_alloc))
+                    return false;
+                if (layer_in_host)
+                {
+                    if (!download_vk_1d(kq_vk, cache.key, cmd, cache_opt)
+                        || !download_vk_1d(ks_vk, cache.key_scale, cmd, cache_opt)
+                        || !download_vk_1d(vq_vk, cache.value, cmd, cache_opt)
+                        || !download_vk_1d(vs_vk, cache.value_scale, cmd, cache_opt))
+                        return false;
+                }
+                else
+                {
+                    cache.key_vk = kq_vk;
+                    cache.key_scale_vk = ks_vk;
+                    cache.value_vk = vq_vk;
+                    cache.value_scale_vk = vs_vk;
+                }
+            }
+            else if (layer_in_host)
             {
                 if (!download_cache(key_cache, cache.key, cache.key_layout, cmd, cache_opt) || !download_cache(value_cache, cache.value, cache.value_layout, cmd, cache_opt))
                     return false;
