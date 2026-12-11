@@ -120,9 +120,16 @@ uint64_t get_system_memory_bytes()
 #if NCNN_VULKAN
 uint64_t get_gpu_memory_budget(const RuntimeConfig& config, const ncnn::VulkanDevice* vkdev)
 {
+    // Query live OS VRAM budget so dynamic VRAM pressure from desktop apps or sibling
+    // engines triggers host-weight fallback instead of failing mid-load with Vulkan OOM.
+    const uint64_t live_budget = vkdev
+        ? (uint64_t)vkdev->get_heap_budget() * 1024 * 1024
+        : UINT64_MAX;
+    if (config.gpu_memory_budget != UINT64_MAX && live_budget != UINT64_MAX)
+        return std::min(config.gpu_memory_budget, live_budget);
     if (config.gpu_memory_budget != UINT64_MAX)
         return config.gpu_memory_budget;
-    return (uint64_t)vkdev->get_heap_budget() * 1024 * 1024;
+    return live_budget;
 }
 
 bool has_separate_host_heap(const ncnn::VulkanDevice* vkdev)
