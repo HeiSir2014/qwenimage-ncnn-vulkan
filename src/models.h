@@ -74,6 +74,7 @@ private:
     std::unique_ptr<ncnn::VkStagingAllocator> vision_encoder_staging_vkallocator;
     std::unique_ptr<ncnn::VkBlobAllocator> transformer_blob_vkallocator;
     std::unique_ptr<ncnn::VkStagingAllocator> transformer_staging_vkallocator;
+    std::unique_ptr<ncnn::VkBlobAllocator> transformer_workspace_vkallocator;
 #endif
 };
 }

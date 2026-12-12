@@ -254,7 +254,7 @@ bool load_transformer_blocks_net(ncnn::Net& net, const ModelFiles& files, const 
     return true;
 }
 #if NCNN_VULKAN
-void set_stage_vkallocators(ncnn::Net& net, std::unique_ptr<ncnn::VkBlobAllocator>& blob_vkallocator, std::unique_ptr<ncnn::VkStagingAllocator>& staging_vkallocator)
+void set_stage_vkallocators(ncnn::Net& net, std::unique_ptr<ncnn::VkBlobAllocator>& blob_vkallocator, std::unique_ptr<ncnn::VkStagingAllocator>& staging_vkallocator, std::unique_ptr<ncnn::VkBlobAllocator>* workspace_vkallocator = nullptr)
 {
     if (!net.opt.use_vulkan_compute)
         return;
@@ -263,8 +263,17 @@ void set_stage_vkallocators(ncnn::Net& net, std::unique_ptr<ncnn::VkBlobAllocato
         blob_vkallocator.reset(new ncnn::VkBlobAllocator(net.vulkan_device()));
     if (!staging_vkallocator)
         staging_vkallocator.reset(new ncnn::VkStagingAllocator(net.vulkan_device()));
+
+    ncnn::VkAllocator* workspace = blob_vkallocator.get();
+    if (workspace_vkallocator)
+    {
+        if (!*workspace_vkallocator)
+            workspace_vkallocator->reset(new ncnn::VkBlobAllocator(net.vulkan_device()));
+        workspace = workspace_vkallocator->get();
+    }
+
     net.opt.blob_vkallocator = blob_vkallocator.get();
-    net.opt.workspace_vkallocator = blob_vkallocator.get();
+    net.opt.workspace_vkallocator = workspace;
     net.opt.staging_vkallocator = staging_vkallocator.get();
 }
 #endif
@@ -597,11 +606,11 @@ bool QwenModelSet::load_transformer(const ModelPaths& paths, const RuntimeConfig
         }
     }
 #if NCNN_VULKAN
-    set_stage_vkallocators(*transformer_input, transformer_blob_vkallocator, transformer_staging_vkallocator);
-    set_stage_vkallocators(*transformer_blocks, transformer_blob_vkallocator, transformer_staging_vkallocator);
-    set_stage_vkallocators(*transformer_output, transformer_blob_vkallocator, transformer_staging_vkallocator);
+    set_stage_vkallocators(*transformer_input, transformer_blob_vkallocator, transformer_staging_vkallocator, &transformer_workspace_vkallocator);
+    set_stage_vkallocators(*transformer_blocks, transformer_blob_vkallocator, transformer_staging_vkallocator, &transformer_workspace_vkallocator);
+    set_stage_vkallocators(*transformer_output, transformer_blob_vkallocator, transformer_staging_vkallocator, &transformer_workspace_vkallocator);
     if (transformer_controlnet)
-        set_stage_vkallocators(*transformer_controlnet, transformer_blob_vkallocator, transformer_staging_vkallocator);
+        set_stage_vkallocators(*transformer_controlnet, transformer_blob_vkallocator, transformer_staging_vkallocator, &transformer_workspace_vkallocator);
 #endif
     cached_transformer_key_ = key;
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -654,6 +663,7 @@ void QwenModelSet::unload_transformer()
     transformer_output.reset();
     transformer_lora.reset();
 #if NCNN_VULKAN
+    transformer_workspace_vkallocator.reset();
     transformer_blob_vkallocator.reset();
     transformer_staging_vkallocator.reset();
 #endif
@@ -662,11 +672,12 @@ void QwenModelSet::unload_transformer()
 void QwenModelSet::clear_transformer_workspace() const
 {
 #if NCNN_VULKAN
-    // call only after all extractors, commands and shared-pool vkmat views are released
-    if (transformer_blob_vkallocator)
-        transformer_blob_vkallocator->clear();
-    if (transformer_staging_vkallocator)
-        transformer_staging_vkallocator->clear();
+    // Workspace allocations use a dedicated allocator so clearing them can never
+    // destroy model weights or in-flight blob views, which share the main blob
+    // allocator. Staging buffers are left to the allocator's normal reuse and are
+    // released on unload.
+    if (transformer_workspace_vkallocator)
+        transformer_workspace_vkallocator->clear();
 #endif
 }
 
