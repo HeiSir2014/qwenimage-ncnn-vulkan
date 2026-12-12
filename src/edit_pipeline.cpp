@@ -374,7 +374,7 @@ bool QwenImageEditPipeline::generate(const EditRequest& request, EditTimings* ti
 
     if (!config_.keep_resident)
         models().unload_all();
-    if (!models().has_loaded_models())
+    if (config_.gpu_memory_budget == UINT64_MAX || !models().has_loaded_models())
     {
         if (!initialize_memory_budget(config_))
             return false;
@@ -613,9 +613,9 @@ bool QwenImageEditPipeline::generate(const EditRequest& request, EditTimings* ti
             if (negative_image_mask[i] == 0.f)
                 negative_prefix_tokens++;
     }
+    uint64_t transformer_weights = 0;
     if (!request.encode_only)
     {
-        uint64_t transformer_weights = 0;
         if (!get_transformer_weight_size(paths_, transformer_weights, request.controlnet_path, request.lora_path) || !configure_auto_low_vram(config_, request.width, request.height, prefix_tokens, negative_prefix_tokens, transformer_weights, true, request.controlnet_path.empty() ? 32 : 48))
             return false;
     }
@@ -656,6 +656,9 @@ bool QwenImageEditPipeline::generate(const EditRequest& request, EditTimings* ti
 
     if (!vision_ok)
     {
+        // Condition cache missed so any previous prefix KV cache is obsolete; release it
+        // before loading vision_encoder to avoid VRAM pressure when transformer is resident.
+        clear_prefill_cache();
         if (!models().load_vision_encoder(paths_, config_))
         {
             fprintf(stderr, "edit vision encoder graph load failed\n");
@@ -699,14 +702,37 @@ bool QwenImageEditPipeline::generate(const EditRequest& request, EditTimings* ti
         && !make_multimodal_feature_rows(vision_features, negative_image_mask, negative_full_tokens, negative_image_embeds, negative_deepstack, negative_full_slots))
         return false;
 
-    // Release any previous edit prefix KV cache before loading the 5GB text encoder
-    // so 16GB cards never hold text_encoder + transformer + old KV cache simultaneously.
+    // Release any previous edit prefix KV cache before loading the edit text encoder
+    // so GPUs never hold text_encoder + transformer + old KV cache simultaneously.
     clear_prefill_cache();
-    // On <=12GB cards (<14 GiB budget) or ControlNet edits (transformer+controlnet ~7.3GB),
-    // release resident transformer/vision/vae before loading edit text_encoder into VRAM so
-    // multimodal encoding never OOMs or spills to host RAM.
+    uint64_t text_weights = 0;
+    {
+        std::error_code ec_param;
+        std::error_code ec_bin;
+        const bool has_edit_te = !paths_.text_encoder_edit.param.empty()
+            && !paths_.text_encoder_edit.bin.empty()
+            && std::filesystem::exists(paths_.text_encoder_edit.param, ec_param)
+            && !ec_param
+            && std::filesystem::exists(paths_.text_encoder_edit.bin, ec_bin)
+            && !ec_bin;
+        const std::string& te_bin = has_edit_te ? paths_.text_encoder_edit.bin : paths_.text_encoder.bin;
+        std::error_code ec_size;
+        const uint64_t sz = std::filesystem::file_size(te_bin, ec_size);
+        if (!ec_size)
+            text_weights = sz;
+    }
+    // Evict resident transformer/vision/vae whenever transformer + edit text_encoder + runtime
+    // headroom would exceed VRAM (e.g. 16GB GPU with Q8_SQ: ~6.9GB transformer + ~8.2GB text_encoder),
+    // as well as on <=12GB cards (<14 GiB budget) or ControlNet edits.
     // In encode_only mode (dedicated encoder node), keep vision/text/vae resident and never unload.
-    if (!request.encode_only && (!request.controlnet_path.empty() || config_.gpu_memory_budget < (14ULL * 1024 * 1024 * 1024)))
+    constexpr uint64_t kEditTextVramHeadroom = 2560ULL * 1024 * 1024;
+    const bool text_transformer_exceeds_vram = transformer_weights > 0 && text_weights > 0
+        && (transformer_weights + text_weights + kEditTextVramHeadroom > config_.gpu_memory_budget);
+    const bool evict_before_edit_text = !request.encode_only
+        && (!request.controlnet_path.empty()
+            || config_.gpu_memory_budget < (14ULL * 1024 * 1024 * 1024)
+            || text_transformer_exceeds_vram);
+    if (evict_before_edit_text)
     {
         models().unload_transformer();
         models().unload_vision_encoder();
@@ -727,9 +753,10 @@ bool QwenImageEditPipeline::generate(const EditRequest& request, EditTimings* ti
         if (text_ok && do_true_cfg)
             text_ok = text_encoder.encode_edit(negative_ids, negative_text_cos, negative_text_sin, negative_text_attention, negative_image_embeds, negative_image_mask, negative_deepstack, negative_full_text);
     }
-    // On 16GB cards, keep text_encoder unloaded during edit transformer so the KV cache stays in GPU VRAM.
+    // On 16GB cards (or whenever text_encoder + transformer cannot coexist in VRAM),
+    // keep text_encoder unloaded during edit transformer so the KV cache stays in GPU VRAM.
     // In encode_only mode on a dedicated encoder node, keep text_encoder resident in memory.
-    if (!config_.keep_resident || (!request.encode_only && config_.gpu_memory_budget < (18ULL * 1024 * 1024 * 1024)))
+    if (!config_.keep_resident || (!request.encode_only && (evict_before_edit_text || config_.gpu_memory_budget < (18ULL * 1024 * 1024 * 1024))))
         models().unload_text_encoder();
     if (!text_ok)
     {
@@ -1099,7 +1126,9 @@ bool QwenImageEditPipeline::generate(const EditRequest& request, EditTimings* ti
         const uint64_t host_kv_layers = total_kv_layers - gpu_kv_layers;
         const uint64_t est_gpu_kv_bytes = kv_per_layer * gpu_kv_layers;
         const uint64_t est_host_kv_bytes = kv_per_layer * host_kv_layers;
-        const uint64_t vae_headroom = 3072ULL * 1024 * 1024;
+        // Reserve headroom for VAE decoder weights + tiles + retained transformer blob pool
+        // (isolated from workspace clear) so caching large GPU prefix KV never starves VAE decode.
+        const uint64_t vae_headroom = 4608ULL * 1024 * 1024;
         uint64_t max_gpu_cached_bytes = 0;
         {
             uint64_t tr_weights = 0;
@@ -1168,7 +1197,18 @@ bool QwenImageEditPipeline::generate(const EditRequest& request, EditTimings* ti
         {
             ncnn::Mat image;
             const Clock::time_point decode_begin = Clock::now();
-            if (!decoder.decode(batch_latents[b], request.width, request.height, image))
+            bool decoded = decoder.decode(batch_latents[b], request.width, request.height, image);
+            if (!decoded && cached_prefill_)
+            {
+                clear_prefill_cache();
+                decoded = decoder.decode(batch_latents[b], request.width, request.height, image);
+            }
+            if (!decoded && config_.keep_resident && models().transformer_blocks)
+            {
+                models().unload_transformer();
+                decoded = decoder.decode(batch_latents[b], request.width, request.height, image);
+            }
+            if (!decoded)
             {
                 fprintf(stderr, "edit VAE decoder failed for image %d\n", b);
                 vae_decode_ok = false;

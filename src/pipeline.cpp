@@ -238,7 +238,7 @@ bool QwenImagePipeline::generate(const GenerateRequest& request, GenerateTimings
     const int latent_height = height / 16;
     if (!config_.keep_resident)
         models().unload_all();
-    if (!models().has_loaded_models())
+    if (config_.gpu_memory_budget == UINT64_MAX || !models().has_loaded_models())
     {
         if (!initialize_memory_budget(config_))
             return false;
@@ -716,7 +716,7 @@ bool QwenImagePipeline::encode_condition(
     out_cache_key.clear();
     if (!loaded_)
         return false;
-    if (!models().has_loaded_models())
+    if (config_.gpu_memory_budget == UINT64_MAX || !models().has_loaded_models())
     {
         if (!initialize_memory_budget(config_))
             return false;
