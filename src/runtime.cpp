@@ -280,10 +280,16 @@ bool configure_auto_low_vram(RuntimeConfig& config, int width, int height, int p
     const uint64_t raw_budget = get_gpu_memory_budget(config, vkdev);
     const bool separate_host = has_separate_host_heap(vkdev);
     // Reserve realistic headroom for OS/display compositor, Vulkan allocator fragmentation,
-    // and sibling resident modules (VAE/Vision/Cutout) so borderline cases (e.g. 15.18GB vs 15.29GB)
-    // spill prefix KV cache cleanly to host instead of crashing mid-prefill with Vulkan OOM.
+    // and sibling resident modules (VAE/Vision/Cutout) so borderline cases (e.g. 15.18GB vs 15.29GB
+    // or 12GB Windows WDDM with desktop apps) spill prefix KV cache cleanly to KIVI-INT8 hybrid/host
+    // instead of hitting WDDM PCIe paging spikes (50-190s/step) or Vulkan OOM.
+#ifdef _WIN32
+    const uint64_t resident_headroom = 2048 * mib;
+#else
+    const uint64_t resident_headroom = 1536 * mib;
+#endif
     const uint64_t headroom = separate_host
-        ? (config.keep_resident ? 1536 * mib : 1024 * mib)
+        ? (config.keep_resident ? resident_headroom : 1024 * mib)
         : 512 * mib;
     const uint64_t budget = raw_budget > headroom * 2 ? raw_budget - headroom : raw_budget;
     const uint64_t both_prefixes = (uint64_t)prefix_tokens + negative_prefix_tokens;
