@@ -13,7 +13,10 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace qwenimage {
@@ -119,10 +122,15 @@ bool resize_pixels(const uint8_t* source, int source_width, int source_height, i
     ncnn::Mat horizontal(width * channels, source_height);
     if (horizontal.empty())
         return false;
+    std::vector<std::vector<AxisTap>> x_taps(width);
+    for (int x = 0; x < width; x++)
+        x_taps[x] = make_axis_taps(source_width, width, x, filter);
+
+    #pragma omp parallel for
     for (int y = 0; y < source_height; y++)
         for (int x = 0; x < width; x++)
         {
-            const std::vector<AxisTap> taps = make_axis_taps(source_width, width, x, filter);
+            const std::vector<AxisTap>& taps = x_taps[x];
             for (int c = 0; c < channels; c++)
             {
                 double value = 0.0;
@@ -132,10 +140,15 @@ bool resize_pixels(const uint8_t* source, int source_width, int source_height, i
             }
         }
 
+    std::vector<std::vector<AxisTap>> y_taps(height);
+    for (int y = 0; y < height; y++)
+        y_taps[y] = make_axis_taps(source_height, height, y, filter);
+
     output.resize(output_size);
+    #pragma omp parallel for
     for (int y = 0; y < height; y++)
     {
-        const std::vector<AxisTap> taps = make_axis_taps(source_height, height, y, filter);
+        const std::vector<AxisTap>& taps = y_taps[y];
         for (int x = 0; x < width; x++)
             for (int c = 0; c < channels; c++)
             {
@@ -225,6 +238,71 @@ bool make_position_table(const std::string& path, ncnn::Mat& position_table)
     const size_t actual = std::fread(position_table.data, sizeof(float), kVisionPositionCount, fp);
     std::fclose(fp);
     return actual == kVisionPositionCount;
+}
+
+bool get_cached_position_table(const std::string& path, ncnn::Mat& position_table)
+{
+    static std::mutex cache_mu;
+    static std::unordered_map<std::string, ncnn::Mat> cache;
+    {
+        std::lock_guard<std::mutex> lock(cache_mu);
+        const auto it = cache.find(path);
+        if (it != cache.end())
+        {
+            position_table = it->second;
+            return true;
+        }
+    }
+    ncnn::Mat loaded;
+    if (!make_position_table(path, loaded))
+        return false;
+    {
+        std::lock_guard<std::mutex> lock(cache_mu);
+        auto res = cache.emplace(path, loaded);
+        position_table = res.first->second;
+    }
+    return true;
+}
+
+std::shared_ptr<const QwenBpeTokenizer> get_cached_processor_tokenizer(const std::string& vocab_path, const std::string& merges_path)
+{
+    static std::mutex cache_mu;
+    static std::unordered_map<std::string, std::shared_ptr<const QwenBpeTokenizer>> cache;
+    const std::string key = vocab_path + "\n" + merges_path;
+    {
+        std::lock_guard<std::mutex> lock(cache_mu);
+        const auto it = cache.find(key);
+        if (it != cache.end())
+            return it->second;
+    }
+
+    SpecialTokensConfig special;
+    special.eos_token = "<|im_end|>";
+    special.pad_token = "<|endoftext|>";
+    QwenBpeTokenizer loaded = QwenBpeTokenizer::LoadFromFiles(vocab_path, merges_path, special, false, false, true);
+    if (loaded.vocab_size() == 0)
+        return nullptr;
+    // the added-token ids are not present in the base vocabulary
+    // register the complete tokenizer_config sequence so ids after <|im_end|> retain the qwen3-vl assignments
+    const char* special_tokens[] = {
+        "<|endoftext|>", "<|im_start|>", "<|im_end|>",
+        "<|object_ref_start|>", "<|object_ref_end|>",
+        "<|box_start|>", "<|box_end|>", "<|quad_start|>", "<|quad_end|>",
+        "<|vision_start|>", "<|vision_end|>", "<|vision_pad|>",
+        "<|image_pad|>", "<|video_pad|>",
+        "<tool_call>", "</tool_call>", "<|fim_prefix|>", "<|fim_middle|>",
+        "<|fim_suffix|>", "<|fim_pad|>", "<|repo_name|>", "<|file_sep|>",
+        "<tool_response>", "</tool_response>", "<think>", "</think>",
+    };
+    for (const char* token : special_tokens)
+        loaded.AddAdditionalSpecialToken(token, true);
+
+    std::shared_ptr<const QwenBpeTokenizer> tokenizer = std::make_shared<QwenBpeTokenizer>(std::move(loaded));
+    {
+        std::lock_guard<std::mutex> lock(cache_mu);
+        auto res = cache.emplace(key, std::move(tokenizer));
+        return res.first->second;
+    }
 }
 
 void make_vision_image(const std::vector<uint8_t>& rgb, int width, int height, const ncnn::Mat& position_table, ncnn::Mat& patch_values, ncnn::Mat& position_values, ncnn::Mat& vision_cos, ncnn::Mat& vision_sin, int token_offset)
@@ -402,35 +480,18 @@ bool prepare_native_edit_request(const std::string& model_dir, const std::vector
 
     const ModelPaths paths = make_model_paths(model_dir);
     ncnn::Mat position_table;
-    if (!make_position_table(paths.vision_pos_embed, position_table))
+    if (!get_cached_position_table(paths.vision_pos_embed, position_table))
     {
         if (error) *error = "missing vision position embedding table";
         return false;
     }
 
-    SpecialTokensConfig special;
-    special.eos_token = "<|im_end|>";
-    special.pad_token = "<|endoftext|>";
-    QwenBpeTokenizer tokenizer = QwenBpeTokenizer::LoadFromFiles(paths.processor_vocab, paths.processor_merges, special, false, false, true);
-    if (tokenizer.vocab_size() == 0)
+    const std::shared_ptr<const QwenBpeTokenizer> tokenizer = get_cached_processor_tokenizer(paths.processor_vocab, paths.processor_merges);
+    if (!tokenizer)
     {
         if (error) *error = "failed to load processor tokenizer";
         return false;
     }
-    // the added-token ids are not present in the base vocabulary
-    // register the complete tokenizer_config sequence so ids after <|im_end|> retain the qwen3-vl assignments
-    const char* special_tokens[] = {
-        "<|endoftext|>", "<|im_start|>", "<|im_end|>",
-        "<|object_ref_start|>", "<|object_ref_end|>",
-        "<|box_start|>", "<|box_end|>", "<|quad_start|>", "<|quad_end|>",
-        "<|vision_start|>", "<|vision_end|>", "<|vision_pad|>",
-        "<|image_pad|>", "<|video_pad|>",
-        "<tool_call>", "</tool_call>", "<|fim_prefix|>", "<|fim_middle|>",
-        "<|fim_suffix|>", "<|fim_pad|>", "<|repo_name|>", "<|file_sep|>",
-        "<tool_response>", "</tool_response>", "<think>", "</think>",
-    };
-    for (const char* token : special_tokens)
-        tokenizer.AddAdditionalSpecialToken(token, true);
 
     std::vector<std::pair<int, int>> vision_grids;
     std::vector<std::vector<uint8_t>> vision_rgb;
@@ -524,7 +585,7 @@ bool prepare_native_edit_request(const std::string& model_dir, const std::vector
         marker += "<|vision_end|>";
     }
     const std::string system = "<|im_start|>system\n" + std::string(kSystemPrompt) + "<|im_end|>\n";
-    const std::vector<int> system_ids = tokenizer.encode(system);
+    const std::vector<int> system_ids = tokenizer->encode(system);
     if (system_ids.empty())
     {
         if (error) *error = "failed to tokenize edit system prompt";
@@ -534,7 +595,7 @@ bool prepare_native_edit_request(const std::string& model_dir, const std::vector
     auto make_text_inputs = [&](const std::string& value, ncnn::Mat& out_ids, ncnn::Mat& out_cos, ncnn::Mat& out_sin, ncnn::Mat& out_attention, ncnn::Mat& out_image_mask) -> bool
     {
         const std::string full_text = system + "<|im_start|>user\n" + marker + value + "<|im_end|>\n<|im_start|>assistant\n";
-        const std::vector<int> ids = tokenizer.encode(full_text);
+        const std::vector<int> ids = tokenizer->encode(full_text);
         if (ids.empty())
         {
             if (error) *error = "failed to tokenize edit prompt";

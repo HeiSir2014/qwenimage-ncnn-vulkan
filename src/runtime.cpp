@@ -5,6 +5,7 @@
 #include "dupup3d.h"
 #include "avgdown3d.h"
 #include "quant_gemm.h"
+#include "vae_ops.h"
 
 #include <algorithm>
 #include <atomic>
@@ -14,8 +15,10 @@
 #include <cstdlib>
 #include <climits>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <mutex>
+#include <sstream>
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -382,13 +385,33 @@ bool load_net(ncnn::Net& net, const ModelFiles& files, const RuntimeConfig& conf
         register_dupup3d_layer(net);
     if (stage == ModelStage::VaeEncoder)
         register_avgdown3d_layer(net);
+    const bool is_vae = (stage == ModelStage::VaeDecoder || stage == ModelStage::VaeEncoder);
+    if (is_vae)
+        register_vae_ops(net);
     if (lora && register_transformer_lora(net, lora, part) != 0)
     {
         fprintf(stderr, "failed to register transformer LoRA layers for %s\n", files.param.c_str());
         return false;
     }
     net.opt.lightmode = true;
-    if (net.load_param(files.param.c_str()) != 0)
+    if (is_vae)
+    {
+        std::ifstream pfile(files.param);
+        if (!pfile)
+        {
+            fprintf(stderr, "failed to read ncnn param %s\n", files.param.c_str());
+            return false;
+        }
+        std::ostringstream pbuf;
+        pbuf << pfile.rdbuf();
+        std::string param = pbuf.str();
+        if (!rewrite_qwen_vae_fused_param(param) || net.load_param_mem(param.c_str()) != 0)
+        {
+            fprintf(stderr, "failed to load fused vae param %s\n", files.param.c_str());
+            return false;
+        }
+    }
+    else if (net.load_param(files.param.c_str()) != 0)
     {
         fprintf(stderr, "failed to load ncnn param %s\n", files.param.c_str());
         return false;

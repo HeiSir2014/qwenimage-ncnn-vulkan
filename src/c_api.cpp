@@ -23,6 +23,9 @@
 #include "gpu.h"
 #include "birefnet.h"
 #include "edit_input.h"
+#include "quant_gemm.h"
+#include "qwen_ops.h"
+#include "vae_ops.h"
 #include "edit_pipeline.h"
 #include "image_io.h"
 #include "pipeline.h"
@@ -53,7 +56,12 @@ void release_gpu()
     g_gpu_refcount--;
 #if NCNN_VULKAN
     if (g_gpu_refcount == 0)
+    {
+        qwenimage::clear_quant_gemm_pipeline_cache();
+        qwenimage::clear_qwen_ops_pipeline_cache();
+        qwenimage::clear_vae_ops_pipeline_cache();
         ncnn::destroy_gpu_instance();
+    }
 #endif
 }
 

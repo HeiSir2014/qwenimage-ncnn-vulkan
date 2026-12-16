@@ -20,6 +20,8 @@ set(QWENIMAGE_CORE_SOURCES
     dupup3d.cpp
     avgdown3d.cpp
     quant_gemm.cpp
+    qwen_ops.cpp
+    vae_ops.cpp
     tokenizer.cpp
     scheduler.cpp
     models.cpp

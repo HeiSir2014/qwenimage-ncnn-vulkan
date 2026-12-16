@@ -28,6 +28,9 @@
 #include "edit_input.h"
 #include "image_io.h"
 #include "pipeline.h"
+#include "quant_gemm.h"
+#include "qwen_ops.h"
+#include "vae_ops.h"
 #include "scheduler.h"
 
 using namespace qwenimage;
@@ -492,7 +495,14 @@ int main(int argc, char** argv)
     }
 
     if (use_vulkan)
+    {
+#if NCNN_VULKAN
+        clear_quant_gemm_pipeline_cache();
+        clear_qwen_ops_pipeline_cache();
+        clear_vae_ops_pipeline_cache();
+#endif
         ncnn::destroy_gpu_instance();
+    }
 
     return ret;
 }

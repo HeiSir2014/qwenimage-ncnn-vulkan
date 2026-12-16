@@ -11,6 +11,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #if NCNN_VULKAN
@@ -789,15 +790,17 @@ void main()
                     sm = unpackHalf2x16(scales_data[gn * p.groups_per_row + g]);
                 const float sc = subgroupShuffle(sm.x, uint(lane & ~3));
                 const float mn = subgroupShuffle(sm.y, uint(lane & ~3));
+                const f16vec2 sc2 = f16vec2(float16_t(sc));
+                const f16vec2 mn2 = f16vec2(float16_t(mn));
                 const uint packed = qdata_data[gn * k_u32_stride + (g << 2) + ucol];
-                B_tile[c0 + 0] = float16_t(fma(float((packed >> 0)  & 0xFu), sc, mn));
-                B_tile[c0 + 1] = float16_t(fma(float((packed >> 4)  & 0xFu), sc, mn));
-                B_tile[c0 + 2] = float16_t(fma(float((packed >> 8)  & 0xFu), sc, mn));
-                B_tile[c0 + 3] = float16_t(fma(float((packed >> 12) & 0xFu), sc, mn));
-                B_tile[c0 + 4] = float16_t(fma(float((packed >> 16) & 0xFu), sc, mn));
-                B_tile[c0 + 5] = float16_t(fma(float((packed >> 20) & 0xFu), sc, mn));
-                B_tile[c0 + 6] = float16_t(fma(float((packed >> 24) & 0xFu), sc, mn));
-                B_tile[c0 + 7] = float16_t(fma(float((packed >> 28) & 0xFu), sc, mn));
+                const f16vec2 w0 = fma(f16vec2(float16_t(packed & 0xFu),         float16_t((packed >> 4)  & 0xFu)), sc2, mn2);
+                const f16vec2 w1 = fma(f16vec2(float16_t((packed >> 8)  & 0xFu), float16_t((packed >> 12) & 0xFu)), sc2, mn2);
+                const f16vec2 w2 = fma(f16vec2(float16_t((packed >> 16) & 0xFu), float16_t((packed >> 20) & 0xFu)), sc2, mn2);
+                const f16vec2 w3 = fma(f16vec2(float16_t((packed >> 24) & 0xFu), float16_t((packed >> 28) & 0xFu)), sc2, mn2);
+                B_tile[c0 + 0] = w0.x; B_tile[c0 + 1] = w0.y;
+                B_tile[c0 + 2] = w1.x; B_tile[c0 + 3] = w1.y;
+                B_tile[c0 + 4] = w2.x; B_tile[c0 + 5] = w2.y;
+                B_tile[c0 + 6] = w3.x; B_tile[c0 + 7] = w3.y;
             }
             else
             {
@@ -1445,22 +1448,25 @@ layout (push_constant) uniform parameter
     int K;
 } p;
 
-shared uint A_tile[64 * 20];
+// 64 rows x 20 ints (80 bytes, 64 active + 16 pad) = 5,120 B (reused as C_scratch in epilogue)
+// 128 rows x 20 uints (80 bytes, 64 active + 16 pad) = 10,240 B
+// Total SMEM = 15,360 B (15.0 KB -> 3 WG/SM on 48 KB SMEM)
+shared int A_tile[64 * 20];
 shared uint B_tile[128 * 20];
-shared int C_scratch[4 * 256];
 
-void unpack_q4_to_i8x8(uint word, int ss, out uint lo, out uint hi)
+// Bit-exact 2-lane SWAR Q4->INT8 unpack for all ss in [0..16]:
+//   u = q * ss + (128 - 8 * ss) in [0..240] (unsigned, zero borrow/overflow across 16-bit lane boundary)
+//   (u ^ 0x80) == int8_t((q - 8) * ss)
+void unpack_q4_to_i8x8(uint word, uint ss_u, uint bias2, out uint lo, out uint hi)
 {
-    int v0 = (int(word & 0xFu) - 8) * ss;
-    int v1 = (int((word >> 4) & 0xFu) - 8) * ss;
-    int v2 = (int((word >> 8) & 0xFu) - 8) * ss;
-    int v3 = (int((word >> 12) & 0xFu) - 8) * ss;
-    int v4 = (int((word >> 16) & 0xFu) - 8) * ss;
-    int v5 = (int((word >> 20) & 0xFu) - 8) * ss;
-    int v6 = (int((word >> 24) & 0xFu) - 8) * ss;
-    int v7 = (int((word >> 28) & 0xFu) - 8) * ss;
-    lo = (uint(v0) & 0xFFu) | ((uint(v1) & 0xFFu) << 8) | ((uint(v2) & 0xFFu) << 16) | ((uint(v3) & 0xFFu) << 24);
-    hi = (uint(v4) & 0xFFu) | ((uint(v5) & 0xFFu) << 8) | ((uint(v6) & 0xFFu) << 16) | ((uint(v7) & 0xFFu) << 24);
+    const uint e02 = ((word & 0xFu) | ((word & 0xF00u) << 8)) * ss_u + bias2;
+    const uint e13 = (((word >> 4) & 0xFu) | ((word & 0xF000u) << 4)) * ss_u + bias2;
+    lo = (e02 | (e13 << 8)) ^ 0x80808080u;
+
+    const uint w_hi = word >> 16;
+    const uint e46 = ((w_hi & 0xFu) | ((w_hi & 0xF00u) << 8)) * ss_u + bias2;
+    const uint e57 = (((w_hi >> 4) & 0xFu) | ((w_hi & 0xF000u) << 4)) * ss_u + bias2;
+    hi = (e46 | (e57 << 8)) ^ 0x80808080u;
 }
 
 void main()
@@ -1471,8 +1477,21 @@ void main()
     const int sg_m = sg_id >> 1;
     const int sg_n = sg_id & 1;
 
-    const int block_n = int(gl_WorkGroupID.x) * 128;
-    const int block_m = int(gl_WorkGroupID.y) * 64;
+    // L2-cache tile swizzling: group 8 M-tiles per N-column so co-scheduled SMs reuse B weights in L2
+    const int num_m = int(gl_NumWorkGroups.y);
+    const int num_n = int(gl_NumWorkGroups.x);
+    const int linear_id = int(gl_WorkGroupID.y) * num_n + int(gl_WorkGroupID.x);
+    const int GROUP_M = 8;
+    const int group_size = GROUP_M * num_n;
+    const int group_id = linear_id / group_size;
+    const int first_m = group_id * GROUP_M;
+    const int cur_group_m = min(num_m - first_m, GROUP_M);
+    const int rem = linear_id - group_id * group_size;
+    const int tile_m = first_m + (rem % cur_group_m);
+    const int tile_n = rem / cur_group_m;
+
+    const int block_n = tile_n * 128;
+    const int block_m = tile_m * 64;
 
     coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc00 = coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
     coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc01 = coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
@@ -1486,63 +1505,75 @@ void main()
     const int k_v4_stride = p.K >> 4;
     const int groups_per_row = p.K >> 5;
 
+    const int a_row0 = tid >> 2;
+    const int a_vcol0 = tid & 3;
+    const int a_gm0 = block_m + a_row0;
+    const int a_dst0 = a_row0 * 20 + (a_vcol0 << 2);
+
+    const int a_row1 = (tid + 128) >> 2;
+    const int a_vcol1 = (tid + 128) & 3;
+    const int a_gm1 = block_m + a_row1;
+    const int a_dst1 = a_row1 * 20 + (a_vcol1 << 2);
+
+    const int b_row0 = tid >> 1;
+    const int b_gloc0 = tid & 1;
+    const int b_gn0 = block_n + b_row0;
+    const int b_dst0 = b_row0 * 20 + (b_gloc0 << 3);
+
+    const int b_row1 = (tid + 128) >> 1;
+    const int b_gloc1 = (tid + 128) & 1;
+    const int b_gn1 = block_n + b_row1;
+    const int b_dst1 = b_row1 * 20 + (b_gloc1 << 3);
+
     for (int k_base = 0; k_base < p.K; k_base += 64)
     {
         const int k_v4_base = k_base >> 4;
         const int g_base = k_base >> 5;
 
-        for (int i = 0; i < 2; i++)
-        {
-            const int idx = tid + i * 128;
-            const int row = idx >> 2;
-            const int vcol = idx & 3;
-            const int gm = block_m + row;
-            const int dst = row * 20 + (vcol << 2);
-            const uvec4 v = (gm < p.M) ? act_i8_data[gm * k_v4_stride + k_v4_base + vcol] : uvec4(0u);
-            A_tile[dst + 0] = v.x;
-            A_tile[dst + 1] = v.y;
-            A_tile[dst + 2] = v.z;
-            A_tile[dst + 3] = v.w;
-        }
+        const uvec4 av0 = (a_gm0 < p.M) ? act_i8_data[a_gm0 * k_v4_stride + k_v4_base + a_vcol0] : uvec4(0u);
+        const uvec4 av1 = (a_gm1 < p.M) ? act_i8_data[a_gm1 * k_v4_stride + k_v4_base + a_vcol1] : uvec4(0u);
+        A_tile[a_dst0 + 0] = int(av0.x); A_tile[a_dst0 + 1] = int(av0.y); A_tile[a_dst0 + 2] = int(av0.z); A_tile[a_dst0 + 3] = int(av0.w);
+        A_tile[a_dst1 + 0] = int(av1.x); A_tile[a_dst1 + 1] = int(av1.y); A_tile[a_dst1 + 2] = int(av1.z); A_tile[a_dst1 + 3] = int(av1.w);
 
-        // 128 rows x 2 groups of 32 weights = 256 groups -> 2 iterations per 128 threads
-        for (int i = 0; i < 2; i++)
+        if (b_gn0 < p.N)
         {
-            const int idx = tid + i * 128;
-            const int row = idx >> 1;
-            const int gloc = idx & 1;
-            const int gn = block_n + row;
-            const int dst = row * 20 + (gloc << 3);
-            if (gn < p.N)
-            {
-                const int g_idx = gn * groups_per_row + g_base + gloc;
-                const uvec4 qv = qdata_data[g_idx];
-                const int ss = int((sub_scales_data[g_idx >> 2] >> ((g_idx & 3) * 8)) & 0xFFu);
-                uint lo0, hi0, lo1, hi1, lo2, hi2, lo3, hi3;
-                unpack_q4_to_i8x8(qv.x, ss, lo0, hi0);
-                unpack_q4_to_i8x8(qv.y, ss, lo1, hi1);
-                unpack_q4_to_i8x8(qv.z, ss, lo2, hi2);
-                unpack_q4_to_i8x8(qv.w, ss, lo3, hi3);
-                B_tile[dst + 0] = lo0;
-                B_tile[dst + 1] = hi0;
-                B_tile[dst + 2] = lo1;
-                B_tile[dst + 3] = hi1;
-                B_tile[dst + 4] = lo2;
-                B_tile[dst + 5] = hi2;
-                B_tile[dst + 6] = lo3;
-                B_tile[dst + 7] = hi3;
-            }
-            else
-            {
-                B_tile[dst + 0] = 0u;
-                B_tile[dst + 1] = 0u;
-                B_tile[dst + 2] = 0u;
-                B_tile[dst + 3] = 0u;
-                B_tile[dst + 4] = 0u;
-                B_tile[dst + 5] = 0u;
-                B_tile[dst + 6] = 0u;
-                B_tile[dst + 7] = 0u;
-            }
+            const int g_idx = b_gn0 * groups_per_row + g_base + b_gloc0;
+            const uvec4 qv = qdata_data[g_idx];
+            const uint ss_u = (sub_scales_data[g_idx >> 2] >> ((g_idx & 3) * 8)) & 0xFFu;
+            const uint bias2 = (128u - 8u * ss_u) * 0x00010001u;
+            uint lo0, hi0, lo1, hi1, lo2, hi2, lo3, hi3;
+            unpack_q4_to_i8x8(qv.x, ss_u, bias2, lo0, hi0);
+            unpack_q4_to_i8x8(qv.y, ss_u, bias2, lo1, hi1);
+            unpack_q4_to_i8x8(qv.z, ss_u, bias2, lo2, hi2);
+            unpack_q4_to_i8x8(qv.w, ss_u, bias2, lo3, hi3);
+            B_tile[b_dst0 + 0] = lo0; B_tile[b_dst0 + 1] = hi0;
+            B_tile[b_dst0 + 2] = lo1; B_tile[b_dst0 + 3] = hi1;
+            B_tile[b_dst0 + 4] = lo2; B_tile[b_dst0 + 5] = hi2;
+            B_tile[b_dst0 + 6] = lo3; B_tile[b_dst0 + 7] = hi3;
+        }
+        else
+        {
+            for (int z = 0; z < 8; z++) B_tile[b_dst0 + z] = 0u;
+        }
+        if (b_gn1 < p.N)
+        {
+            const int g_idx = b_gn1 * groups_per_row + g_base + b_gloc1;
+            const uvec4 qv = qdata_data[g_idx];
+            const uint ss_u = (sub_scales_data[g_idx >> 2] >> ((g_idx & 3) * 8)) & 0xFFu;
+            const uint bias2 = (128u - 8u * ss_u) * 0x00010001u;
+            uint lo0, hi0, lo1, hi1, lo2, hi2, lo3, hi3;
+            unpack_q4_to_i8x8(qv.x, ss_u, bias2, lo0, hi0);
+            unpack_q4_to_i8x8(qv.y, ss_u, bias2, lo1, hi1);
+            unpack_q4_to_i8x8(qv.z, ss_u, bias2, lo2, hi2);
+            unpack_q4_to_i8x8(qv.w, ss_u, bias2, lo3, hi3);
+            B_tile[b_dst1 + 0] = lo0; B_tile[b_dst1 + 1] = hi0;
+            B_tile[b_dst1 + 2] = lo1; B_tile[b_dst1 + 3] = hi1;
+            B_tile[b_dst1 + 4] = lo2; B_tile[b_dst1 + 5] = hi2;
+            B_tile[b_dst1 + 6] = lo3; B_tile[b_dst1 + 7] = hi3;
+        }
+        else
+        {
+            for (int z = 0; z < 8; z++) B_tile[b_dst1 + z] = 0u;
         }
 
         barrier();
@@ -1584,7 +1615,7 @@ void main()
 #ifdef QUANT_GEMM_PACK4
     const int M4 = p.M >> 2;
     #define STORE_TILE_W4(ACC, MOFF, NOFF) \
-        coopMatStore(ACC, C_scratch, sg_base, 16, gl_CooperativeMatrixLayoutRowMajor); \
+        coopMatStore(ACC, A_tile, sg_base, 16, gl_CooperativeMatrixLayoutRowMajor); \
         controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease); \
         for (int e = 0; e < 2; e++) { \
             const int li = lane + e * 32; \
@@ -1596,24 +1627,24 @@ void main()
                 const int c_off = sg_base + (rb << 6) + col; \
                 const int gm0 = gmb << 2; \
                 const float sw = w_scale_data[gn]; \
-                const float v0 = float(C_scratch[c_off])      * act_scale_data[gm0 + 0] * sw; \
-                const float v1 = float(C_scratch[c_off + 16]) * act_scale_data[gm0 + 1] * sw; \
-                const float v2 = float(C_scratch[c_off + 32]) * act_scale_data[gm0 + 2] * sw; \
-                const float v3 = float(C_scratch[c_off + 48]) * act_scale_data[gm0 + 3] * sw; \
+                const float v0 = float(A_tile[c_off])      * act_scale_data[gm0 + 0] * sw; \
+                const float v1 = float(A_tile[c_off + 16]) * act_scale_data[gm0 + 1] * sw; \
+                const float v2 = float(A_tile[c_off + 32]) * act_scale_data[gm0 + 2] * sw; \
+                const float v3 = float(A_tile[c_off + 48]) * act_scale_data[gm0 + 3] * sw; \
                 buffer_st4(top_blob_data, gmb * p.N + gn, afpvec4(v0, v1, v2, v3)); \
             } \
         } \
         controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
 #else
     #define STORE_TILE_W4(ACC, MOFF, NOFF) \
-        coopMatStore(ACC, C_scratch, sg_base, 16, gl_CooperativeMatrixLayoutRowMajor); \
+        coopMatStore(ACC, A_tile, sg_base, 16, gl_CooperativeMatrixLayoutRowMajor); \
         controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease); \
         for (int e = 0; e < 8; e++) { \
             const int li = lane + e * 32; \
             const int gm = base_m + (MOFF) + (li >> 4); \
             const int gn = base_n + (NOFF) + (li & 15); \
             if (gm < p.M && gn < p.N) { \
-                const float val = float(C_scratch[sg_base + li]) * act_scale_data[gm] * w_scale_data[gn]; \
+                const float val = float(A_tile[sg_base + li]) * act_scale_data[gm] * w_scale_data[gn]; \
                 buffer_st1(top_blob_data, gm * p.N + gn, afp(val)); \
             } \
         } \
@@ -1657,12 +1688,11 @@ layout (push_constant) uniform parameter
     int K;
 } p;
 
-// 64 rows x 20 uints (80 bytes, 64 active + 16 pad) = 5,120 B
+// 64 rows x 20 ints (80 bytes, 64 active + 16 pad) = 5,120 B (reused as C_scratch in epilogue)
 // 128 rows x 20 uints (80 bytes, 64 active + 16 pad) = 10,240 B
-// C_scratch: 4 subgroups x 256 int32 = 4,096 B -> total 19,456 B
-shared uint A_tile[64 * 20];
+// Total SMEM = 15,360 B (15.0 KB -> 3 WG/SM on 48 KB SMEM)
+shared int A_tile[64 * 20];
 shared uint B_tile[128 * 20];
-shared int C_scratch[4 * 256];
 
 void main()
 {
@@ -1672,8 +1702,21 @@ void main()
     const int sg_m = sg_id >> 1; // 0..1 (2 rows of 32 = 64)
     const int sg_n = sg_id & 1;  // 0..1 (2 cols of 64 = 128)
 
-    const int block_n = int(gl_WorkGroupID.x) * 128;
-    const int block_m = int(gl_WorkGroupID.y) * 64;
+    // L2-cache tile swizzling: group 8 M-tiles per N-column so co-scheduled SMs reuse B weights in L2
+    const int num_m = int(gl_NumWorkGroups.y);
+    const int num_n = int(gl_NumWorkGroups.x);
+    const int linear_id = int(gl_WorkGroupID.y) * num_n + int(gl_WorkGroupID.x);
+    const int GROUP_M = 8;
+    const int group_size = GROUP_M * num_n;
+    const int group_id = linear_id / group_size;
+    const int first_m = group_id * GROUP_M;
+    const int cur_group_m = min(num_m - first_m, GROUP_M);
+    const int rem = linear_id - group_id * group_size;
+    const int tile_m = first_m + (rem % cur_group_m);
+    const int tile_n = rem / cur_group_m;
+
+    const int block_n = tile_n * 128;
+    const int block_m = tile_m * 64;
 
     coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc00 = coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
     coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc01 = coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
@@ -1698,10 +1741,10 @@ void main()
             const int gm = block_m + row;
             const int dst = row * 20 + (vcol << 2);
             const uvec4 v = (gm < p.M) ? act_i8_data[gm * k_v4_stride + k_v4_base + vcol] : uvec4(0u);
-            A_tile[dst + 0] = v.x;
-            A_tile[dst + 1] = v.y;
-            A_tile[dst + 2] = v.z;
-            A_tile[dst + 3] = v.w;
+            A_tile[dst + 0] = int(v.x);
+            A_tile[dst + 1] = int(v.y);
+            A_tile[dst + 2] = int(v.z);
+            A_tile[dst + 3] = int(v.w);
         }
 
         for (int i = 0; i < 4; i++)
@@ -1757,7 +1800,7 @@ void main()
 #ifdef QUANT_GEMM_PACK4
     const int M4 = p.M >> 2;
     #define STORE_TILE_I8(ACC, MOFF, NOFF) \
-        coopMatStore(ACC, C_scratch, sg_base, 16, gl_CooperativeMatrixLayoutRowMajor); \
+        coopMatStore(ACC, A_tile, sg_base, 16, gl_CooperativeMatrixLayoutRowMajor); \
         controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease); \
         for (int e = 0; e < 2; e++) { \
             const int li = lane + e * 32; \
@@ -1769,24 +1812,24 @@ void main()
                 const int c_off = sg_base + (rb << 6) + col; \
                 const int gm0 = gmb << 2; \
                 const float sw = w_scale_data[gn]; \
-                const float v0 = float(C_scratch[c_off])      * act_scale_data[gm0 + 0] * sw; \
-                const float v1 = float(C_scratch[c_off + 16]) * act_scale_data[gm0 + 1] * sw; \
-                const float v2 = float(C_scratch[c_off + 32]) * act_scale_data[gm0 + 2] * sw; \
-                const float v3 = float(C_scratch[c_off + 48]) * act_scale_data[gm0 + 3] * sw; \
+                const float v0 = float(A_tile[c_off])      * act_scale_data[gm0 + 0] * sw; \
+                const float v1 = float(A_tile[c_off + 16]) * act_scale_data[gm0 + 1] * sw; \
+                const float v2 = float(A_tile[c_off + 32]) * act_scale_data[gm0 + 2] * sw; \
+                const float v3 = float(A_tile[c_off + 48]) * act_scale_data[gm0 + 3] * sw; \
                 buffer_st4(top_blob_data, gmb * p.N + gn, afpvec4(v0, v1, v2, v3)); \
             } \
         } \
         controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
 #else
     #define STORE_TILE_I8(ACC, MOFF, NOFF) \
-        coopMatStore(ACC, C_scratch, sg_base, 16, gl_CooperativeMatrixLayoutRowMajor); \
+        coopMatStore(ACC, A_tile, sg_base, 16, gl_CooperativeMatrixLayoutRowMajor); \
         controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease); \
         for (int e = 0; e < 8; e++) { \
             const int li = lane + e * 32; \
             const int gm = base_m + (MOFF) + (li >> 4); \
             const int gn = base_n + (NOFF) + (li & 15); \
             if (gm < p.M && gn < p.N) { \
-                const float val = float(C_scratch[sg_base + li]) * act_scale_data[gm] * w_scale_data[gn]; \
+                const float val = float(A_tile[sg_base + li]) * act_scale_data[gm] * w_scale_data[gn]; \
                 buffer_st1(top_blob_data, gm * p.N + gn, afp(val)); \
             } \
         } \
@@ -2292,6 +2335,75 @@ static void append_calib_record(const char* path, const std::string& layer_name,
     std::fclose(fp);
 }
 
+#if NCNN_VULKAN
+
+static uint64_t fnv1a_64(const void* data, size_t bytes)
+{
+    const uint8_t* p = static_cast<const uint8_t*>(data);
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < bytes; i++)
+    {
+        h ^= p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+// Single-slot cache of the most recent dynamic activation quantization (act_i8 + act_scale).
+// Q/K/V projections share one input tensor, as do Gate/Up, so consecutive layers hit this entry
+// and skip the quant_act dispatch + barrier. Buffers are allocated from blob_vkallocator (never
+// cleared mid-inference, unlike workspace_vkallocator) and released on cache eviction,
+// clear_quant_gemm_pipeline_cache(), and QuantGemm::destroy_pipeline() before any owning
+// allocator is destroyed. Holding bottom_blob keeps the input allocation live so its
+// (data, offset) identity cannot be recycled into a different tensor between cache checks.
+struct ActQuantCacheEntry
+{
+    const ncnn::VulkanDevice* vkdev = nullptr;
+    ncnn::VkAllocator* allocator = nullptr;
+    const ncnn::VkCompute* cmd = nullptr;
+    const ncnn::VkBufferMemory* buf_data = nullptr;
+    size_t buf_offset = 0;
+    int M = 0;
+    int K = 0;
+    int elempack = 0;
+    size_t elemsize = 0;
+    uint64_t smooth_hash = 0;
+    uint64_t pending_after = 0;
+    ncnn::VkMat bottom_blob;
+    ncnn::VkMat act_i8;
+    ncnn::VkMat act_scale;
+};
+
+// Allocated lazily on the heap so VkMat destructors never run during static teardown.
+static std::mutex g_act_quant_cache_mu;
+static ActQuantCacheEntry* g_act_quant_cache = nullptr;
+
+static void clear_act_quant_cache()
+{
+    std::lock_guard<std::mutex> lock(g_act_quant_cache_mu);
+    if (!g_act_quant_cache)
+        return;
+    ActQuantCacheEntry* e = g_act_quant_cache;
+    e->bottom_blob.release();
+    e->act_i8.release();
+    e->act_scale.release();
+    e->vkdev = nullptr;
+    e->allocator = nullptr;
+    e->cmd = nullptr;
+    e->buf_data = nullptr;
+    e->buf_offset = 0;
+    e->M = 0;
+    e->K = 0;
+    e->elempack = 0;
+    e->elemsize = 0;
+    e->smooth_hash = 0;
+    e->pending_after = 0;
+    delete e;
+    g_act_quant_cache = nullptr;
+}
+
+#endif // NCNN_VULKAN
+
 } // namespace
 
 QuantGemm::QuantGemm()
@@ -2301,7 +2413,7 @@ QuantGemm::QuantGemm()
     , pipeline_quant_act_(nullptr), pipeline_quant_act_pack4_(nullptr)
     , pipeline_calib_(nullptr), pipeline_calib_pack4_(nullptr)
     , use_coopmat_(false), use_w8a8_int8_(false), use_w4a8_int8_(false)
-    , has_smooth_(false), calib_enabled_(false)
+    , has_smooth_(false), smooth_is_identity_(true), smooth_hash_(0), calib_enabled_(false)
 #endif
 {
     one_blob_only = true;
@@ -2383,6 +2495,26 @@ int QuantGemm::load_model(const ncnn::ModelBin& mb)
 
     if (qdata_.empty() || scales_.empty())
         return -100;
+#if NCNN_VULKAN
+    smooth_is_identity_ = true;
+    smooth_hash_ = 0;
+    if ((qtype_ == kQTypeQ4_SQ || qtype_ == kQTypeQ8_SQ) && !smooth_inv_s_.empty())
+    {
+        const float* inv_s = reinterpret_cast<const float*>(smooth_inv_s_.data);
+        bool identity = true;
+        for (int k = 0; k < K_; k++)
+        {
+            if (!(std::fabs(inv_s[k] - 1.0f) < 1e-6f))
+            {
+                identity = false;
+                break;
+            }
+        }
+        smooth_is_identity_ = identity;
+        if (!identity)
+            smooth_hash_ = fnv1a_64(inv_s, (size_t)K_ * sizeof(float));
+    }
+#endif
     return 0;
 }
 
@@ -2545,30 +2677,30 @@ int QuantGemm::forward(const ncnn::Mat& bottom_blob, ncnn::Mat& top_blob, const 
 
 #if NCNN_VULKAN
 
+static std::mutex g_quant_pipe_mu;
+static std::unordered_map<std::string, ncnn::Pipeline*> g_quant_pipe_cache;
+
 int QuantGemm::create_pipeline(const ncnn::Option& opt)
 {
     if (!opt.use_vulkan_compute)
         return 0;
 
-    delete pipeline_;
     pipeline_ = nullptr;
-    delete pipeline_pack4_;
     pipeline_pack4_ = nullptr;
-    delete pipeline_quant_act_;
     pipeline_quant_act_ = nullptr;
-    delete pipeline_quant_act_pack4_;
     pipeline_quant_act_pack4_ = nullptr;
-    delete pipeline_calib_;
     pipeline_calib_ = nullptr;
-    delete pipeline_calib_pack4_;
     pipeline_calib_pack4_ = nullptr;
     use_w8a8_int8_ = false;
     use_w4a8_int8_ = false;
     has_smooth_ = (qtype_ == kQTypeQ4_SQ || qtype_ == kQTypeQ8_SQ);
+    const bool quant_act_smooth = has_smooth_ && !smooth_is_identity_;
     calib_enabled_ = (env_calib_out_path() != nullptr);
 
-    // 64x128x32 coopmat tile uses (64*40 + 128*40)*2 + 1024*4 = 19,456 bytes shared memory
+    // 64x128x32 FP16 coopmat tile uses (64*40 + 128*40)*2 + 1024*4 = 19,456 bytes shared memory
+    // 64x128x64 INT8 coopmat tile reuses A_tile for epilogue -> (64*20 + 128*20)*4 = 15,360 bytes (15.0 KB)
     constexpr uint32_t kRequiredCoopMatSmem = 19456;
+    constexpr uint32_t kRequiredInt8CoopMatSmem = 15360;
     use_coopmat_ = opt.use_cooperative_matrix
                    && vkdev->info.support_VK_KHR_cooperative_matrix()
                    && vkdev->info.support_cooperative_matrix()
@@ -2579,6 +2711,23 @@ int QuantGemm::create_pipeline(const ncnn::Option& opt)
                    && vkdev->info.subgroup_size() == 32;
 
     auto build_shader = [&](const char* src, bool pack4, bool smooth, int lx, int ly, ncnn::Pipeline*& out_pipe) -> int {
+        char key_buf[128];
+        std::snprintf(key_buf, sizeof(key_buf), "%p|%p|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d",
+            (const void*)vkdev, (const void*)src, int(pack4), int(smooth),
+            int(opt.use_bf16_storage), int(opt.use_bf16_packed),
+            int(opt.use_fp16_storage), int(opt.use_fp16_packed), int(opt.use_fp16_arithmetic),
+            int(opt.use_int8_storage), lx, ly);
+        const std::string cache_key(key_buf);
+
+        {
+            std::lock_guard<std::mutex> lock(g_quant_pipe_mu);
+            auto it = g_quant_pipe_cache.find(cache_key);
+            if (it != g_quant_pipe_cache.end())
+            {
+                out_pipe = it->second;
+                return 0;
+            }
+        }
         std::string shader_src(src);
         std::string defs;
         if (pack4) defs += "#define QUANT_GEMM_PACK4 1\n";
@@ -2603,6 +2752,15 @@ int QuantGemm::create_pipeline(const ncnn::Option& opt)
         {
             delete pipe;
             return ret;
+        }
+        {
+            std::lock_guard<std::mutex> lock(g_quant_pipe_mu);
+            auto [it, inserted] = g_quant_pipe_cache.emplace(cache_key, pipe);
+            if (!inserted)
+            {
+                delete pipe;
+                pipe = it->second;
+            }
         }
         out_pipe = pipe;
         return 0;
@@ -2630,7 +2788,7 @@ int QuantGemm::create_pipeline(const ncnn::Option& opt)
         && vkdev->info.support_int8_storage()
         && vkdev->info.support_int8_arithmetic()
         && (vkdev->info.support_subgroup_ops() & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT)
-        && vkdev->info.max_shared_memory_size() >= kRequiredCoopMatSmem
+        && vkdev->info.max_shared_memory_size() >= kRequiredInt8CoopMatSmem
         && vkdev->info.subgroup_size() == 32)
     {
         int cm_M = 0, cm_N = 0, cm_K = 0, cm_sg = 0;
@@ -2642,12 +2800,12 @@ int QuantGemm::create_pipeline(const ncnn::Option& opt)
         {
             const bool is_w4 = (qtype_ == kQTypeQ4_SQ);
             const char* gemm_src = is_w4 ? k_quant_gemm_w4a8_coopmat_shader : k_quant_gemm_w8a8_coopmat_shader;
-            int ret = build_shader(k_quant_act_i8_shader, false, has_smooth_, 128, 1, pipeline_quant_act_);
+            int ret = build_shader(k_quant_act_i8_shader, false, quant_act_smooth, 128, 1, pipeline_quant_act_);
             if (ret == 0)
                 ret = build_shader(gemm_src, false, false, 128, 1, pipeline_);
             if (ret == 0 && opt.use_packing_layout)
             {
-                ret = build_shader(k_quant_act_i8_shader, true, has_smooth_, 128, 1, pipeline_quant_act_pack4_);
+                ret = build_shader(k_quant_act_i8_shader, true, quant_act_smooth, 128, 1, pipeline_quant_act_pack4_);
                 if (ret == 0)
                     ret = build_shader(gemm_src, true, false, 128, 1, pipeline_pack4_);
             }
@@ -2672,10 +2830,10 @@ int QuantGemm::create_pipeline(const ncnn::Option& opt)
                 return 0;
             }
             fprintf(stderr, "[QuantGemm] INT8 CoopMat pipeline failed (qtype=%d, ret=%d)\n", qtype_, ret);
-            delete pipeline_; pipeline_ = nullptr;
-            delete pipeline_pack4_; pipeline_pack4_ = nullptr;
-            delete pipeline_quant_act_; pipeline_quant_act_ = nullptr;
-            delete pipeline_quant_act_pack4_; pipeline_quant_act_pack4_ = nullptr;
+            pipeline_ = nullptr;
+            pipeline_pack4_ = nullptr;
+            pipeline_quant_act_ = nullptr;
+            pipeline_quant_act_pack4_ = nullptr;
         }
     }
 
@@ -2694,7 +2852,6 @@ int QuantGemm::create_pipeline(const ncnn::Option& opt)
                 ret = build_shader(simt_src, true, false, 16, 16, pipeline_pack4_);
                 if (ret != 0)
                 {
-                    delete pipeline_;
                     pipeline_ = nullptr;
                 }
             }
@@ -2744,7 +2901,6 @@ int QuantGemm::create_pipeline(const ncnn::Option& opt)
             ret = build_shader(pick_shader(coop), true, false, lx, ly, pipeline_pack4_);
             if (ret != 0)
             {
-                delete pipeline_;
                 pipeline_ = nullptr;
                 return ret;
             }
@@ -2769,6 +2925,7 @@ int QuantGemm::create_pipeline(const ncnn::Option& opt)
 
 int QuantGemm::destroy_pipeline(const ncnn::Option& opt)
 {
+    clear_act_quant_cache();
     if (calib_enabled_ && !calib_max_vk_.empty() && vkdev)
     {
         const char* path = env_calib_out_path();
@@ -2793,17 +2950,12 @@ int QuantGemm::destroy_pipeline(const ncnn::Option& opt)
             }
         }
     }
-    delete pipeline_;
+    // Pipelines are owned by g_quant_pipe_cache and freed in clear_quant_gemm_pipeline_cache().
     pipeline_ = nullptr;
-    delete pipeline_pack4_;
     pipeline_pack4_ = nullptr;
-    delete pipeline_quant_act_;
     pipeline_quant_act_ = nullptr;
-    delete pipeline_quant_act_pack4_;
     pipeline_quant_act_pack4_ = nullptr;
-    delete pipeline_calib_;
     pipeline_calib_ = nullptr;
-    delete pipeline_calib_pack4_;
     pipeline_calib_pack4_ = nullptr;
     qdata_vk_.release();
     scales_vk_.release();
@@ -2988,30 +3140,57 @@ int QuantGemm::forward(const ncnn::VkMat& bottom_blob, ncnn::VkMat& top_blob, nc
         if (!qpipe)
             return -1;
 
-        ncnn::VkMat act_i8;
-        act_i8.create(M * (K_ / 4), 4u, 1, opt.workspace_vkallocator);
-        ncnn::VkMat act_scale;
-        act_scale.create(M, 4u, 1, opt.workspace_vkallocator);
-        if (act_i8.empty() || act_scale.empty())
+        const bool quant_act_smooth = has_smooth_ && !smooth_is_identity_;
+        ncnn::VkAllocator* act_alloc = opt.blob_vkallocator ? opt.blob_vkallocator : opt.workspace_vkallocator;
+        if (!act_alloc)
             return -100;
 
-        // Pass 1: dynamic per-token INT8 activation quantization (with optional SmoothQuant inv_s[K])
-        std::vector<ncnn::VkMat> q_bindings(has_smooth_ ? 4 : 3);
-        q_bindings[0] = bottom_blob;
-        q_bindings[1] = act_i8;
-        q_bindings[2] = act_scale;
-        if (has_smooth_)
-            q_bindings[3] = smooth_inv_s_vk_;
+        ncnn::VkMat act_i8;
+        ncnn::VkMat act_scale;
+        bool cache_hit = false;
+        {
+            std::lock_guard<std::mutex> lock(g_act_quant_cache_mu);
+            ActQuantCacheEntry* e = g_act_quant_cache;
+            if (e && e->vkdev == vkdev && e->allocator == act_alloc
+                && e->cmd == &cmd
+                && e->buf_data == bottom_blob.data
+                && e->buf_offset == bottom_blob.offset
+                && e->M == M && e->K == K_ && e->elempack == elempack
+                && e->elemsize == bottom_blob.elemsize
+                && e->smooth_hash == smooth_hash_
+                && cmd.pending_dispatch_total() >= e->pending_after)
+            {
+                act_i8 = e->act_i8;
+                act_scale = e->act_scale;
+                cache_hit = true;
+            }
+        }
 
-        std::vector<ncnn::vk_constant_type> q_constants(2);
-        q_constants[0].i = M;
-        q_constants[1].i = K_;
+        if (!cache_hit)
+        {
+            act_i8.create(M * (K_ / 4), 4u, 1, act_alloc);
+            act_scale.create(M, 4u, 1, act_alloc);
+            if (act_i8.empty() || act_scale.empty())
+                return -100;
 
-        ncnn::VkMat q_dispatcher;
-        q_dispatcher.w = ((elempack == 4) ? (M / 4) : M) * 128;
-        q_dispatcher.h = 1;
-        q_dispatcher.c = 1;
-        cmd.record_pipeline(qpipe, q_bindings, q_constants, q_dispatcher);
+            // Pass 1: dynamic per-token INT8 activation quantization (with optional SmoothQuant inv_s[K])
+            std::vector<ncnn::VkMat> q_bindings(quant_act_smooth ? 4 : 3);
+            q_bindings[0] = bottom_blob;
+            q_bindings[1] = act_i8;
+            q_bindings[2] = act_scale;
+            if (quant_act_smooth)
+                q_bindings[3] = smooth_inv_s_vk_;
+
+            std::vector<ncnn::vk_constant_type> q_constants(2);
+            q_constants[0].i = M;
+            q_constants[1].i = K_;
+
+            ncnn::VkMat q_dispatcher;
+            q_dispatcher.w = ((elempack == 4) ? (M / 4) : M) * 128;
+            q_dispatcher.h = 1;
+            q_dispatcher.c = 1;
+            cmd.record_pipeline(qpipe, q_bindings, q_constants, q_dispatcher);
+        }
 
         // Pass 2: W8A8-INT8 or W4A8-INT8 16x16x32 Cooperative Matrix GEMM
         std::vector<ncnn::VkMat> bindings(use_w4a8_int8_ ? 6 : 5);
@@ -3033,6 +3212,28 @@ int QuantGemm::forward(const ncnn::VkMat& bottom_blob, ncnn::VkMat& top_blob, nc
         dispatcher.h = (M + 63) / 64;
         dispatcher.c = 1;
         cmd.record_pipeline(pipe, bindings, constants, dispatcher);
+
+        if (!cache_hit)
+        {
+            std::lock_guard<std::mutex> lock(g_act_quant_cache_mu);
+            if (!g_act_quant_cache)
+                g_act_quant_cache = new ActQuantCacheEntry();
+            ActQuantCacheEntry& e = *g_act_quant_cache;
+            e.vkdev = vkdev;
+            e.allocator = act_alloc;
+            e.cmd = &cmd;
+            e.buf_data = bottom_blob.data;
+            e.buf_offset = bottom_blob.offset;
+            e.M = M;
+            e.K = K_;
+            e.elempack = elempack;
+            e.elemsize = bottom_blob.elemsize;
+            e.smooth_hash = smooth_hash_;
+            e.pending_after = cmd.pending_dispatch_total();
+            e.bottom_blob = bottom_blob;
+            e.act_i8 = act_i8;
+            e.act_scale = act_scale;
+        }
         return 0;
     }
 
@@ -3116,6 +3317,15 @@ int QuantGemm::forward(const ncnn::VkMat& bottom_blob, ncnn::VkMat& top_blob, nc
 
     cmd.record_pipeline(pipe, bindings, constants, dispatcher);
     return 0;
+}
+
+void clear_quant_gemm_pipeline_cache()
+{
+    clear_act_quant_cache();
+    std::lock_guard<std::mutex> lock(g_quant_pipe_mu);
+    for (auto& kv : g_quant_pipe_cache)
+        delete kv.second;
+    g_quant_pipe_cache.clear();
 }
 
 #endif // NCNN_VULKAN

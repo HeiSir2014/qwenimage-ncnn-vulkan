@@ -374,9 +374,11 @@ bool QwenImagePipeline::generate(const GenerateRequest& request, GenerateTimings
         bool text_ok = encode_prompt(positive_ids, text_embeds, valid_output_tokens);
         if (text_ok && do_true_cfg)
             text_ok = encode_prompt(negative_ids, negative_text_embeds, negative_valid_output_tokens);
-        // Keep text_encoder resident for standard T2I sizes (<= 1.2M px) on 16GB cards;
-        // only unload on large outputs or CFG where transformer + text_encoder would exceed VRAM.
-        const bool t2i_tight_vram = config_.gpu_memory_budget < (18ULL * 1024 * 1024 * 1024)
+        // Keep text_encoder resident when its weights live in host RAM (0 VRAM), or for standard
+        // T2I sizes (<= 1.2M px) on 16GB cards; only unload VRAM weights when tight.
+        const bool te_in_host = models().text_encoder && models().text_encoder->opt.use_weights_in_host_memory;
+        const bool t2i_tight_vram = !te_in_host
+            && config_.gpu_memory_budget < (18ULL * 1024 * 1024 * 1024)
             && (image_tokens > 4608 || do_true_cfg);
         if (!config_.keep_resident || t2i_tight_vram)
             models().unload_text_encoder();

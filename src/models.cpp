@@ -2,6 +2,7 @@
 
 #include "models.h"
 #include "quant_gemm.h"
+#include "qwen_ops.h"
 
 #include <chrono>
 #include <filesystem>
@@ -230,12 +231,18 @@ bool load_transformer_blocks_net(ncnn::Net& net, const ModelFiles& files, const 
         fprintf(stderr, "failed to prepare transformer KV-cache param %s\n", files.param.c_str());
         return false;
     }
+    if (!rewrite_qwen_dit_fused_param(param, true, qwen_sage_attention_enabled()))
+    {
+        fprintf(stderr, "failed to rewrite fused transformer param %s\n", files.param.c_str());
+        return false;
+    }
     if (controlnet && !append_control_projection_graph(param, control_scale))
     {
         fprintf(stderr, "failed to prepare in-memory ControlNet graph %s\n", files.param.c_str());
         return false;
     }
     register_quant_gemm_layer(net);
+    register_qwen_ops(net);
     if (lora && register_transformer_lora(net, lora, TransformerPart::Blocks) != 0)
     {
         fprintf(stderr, "failed to register transformer block LoRA layers\n");

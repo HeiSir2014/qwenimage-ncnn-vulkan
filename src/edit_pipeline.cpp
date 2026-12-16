@@ -753,10 +753,15 @@ bool QwenImageEditPipeline::generate(const EditRequest& request, EditTimings* ti
         if (text_ok && do_true_cfg)
             text_ok = text_encoder.encode_edit(negative_ids, negative_text_cos, negative_text_sin, negative_text_attention, negative_image_embeds, negative_image_mask, negative_deepstack, negative_full_text);
     }
-    // On 16GB cards (or whenever text_encoder + transformer cannot coexist in VRAM),
-    // keep text_encoder unloaded during edit transformer so the KV cache stays in GPU VRAM.
-    // In encode_only mode on a dedicated encoder node, keep text_encoder resident in memory.
-    if (!config_.keep_resident || (!request.encode_only && (evict_before_edit_text || config_.gpu_memory_budget < (18ULL * 1024 * 1024 * 1024))))
+    // Keep text_encoder resident when it lives in host RAM or fits alongside transformer + KV cache
+    // (e.g. Q4_SQ ~4.6GB TE + Q4_SQ ~4.1GB DiT + 1-ref KV on 16GB GPU).
+    const bool te_in_host = models().text_encoder && models().text_encoder->opt.use_weights_in_host_memory;
+    const uint64_t prefix_kv_est = static_cast<uint64_t>(prefix_tokens + (do_true_cfg ? negative_prefix_tokens : 0))
+        * 4096ULL * 2ULL * 2ULL * 32ULL;
+    const bool te_fits_with_kv = te_in_host
+        || (transformer_weights > 0 && text_weights > 0
+            && (transformer_weights + text_weights + prefix_kv_est + kEditTextVramHeadroom <= config_.gpu_memory_budget));
+    if (!config_.keep_resident || (!request.encode_only && (evict_before_edit_text || !te_fits_with_kv)))
         models().unload_text_encoder();
     if (!text_ok)
     {

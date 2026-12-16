@@ -1,6 +1,7 @@
 // qwen-image implemented with ncnn library
 
 #include "transformer.h"
+#include "qwen_ops.h"
 
 #include <algorithm>
 #include <cmath>
@@ -81,16 +82,48 @@ void make_axis(double position, int dim, float* cos, float* sin)
     }
 }
 
-bool make_modulation_rows(const ncnn::Mat& source, int source_row, int rows, std::array<ncnn::Mat, 4>& expanded)
+bool blocks_use_fused_adaln(const ncnn::Net& net)
+{
+    for (const ncnn::Layer* layer : net.layers())
+    {
+        if (layer && layer->type == "QwenAdaLNAffine")
+            return true;
+    }
+    return false;
+}
+
+bool can_broadcast_modulation(const QwenModelSet& models)
+{
+    return models.transformer_blocks
+        && !models.transformer_controlnet
+        && blocks_use_fused_adaln(*models.transformer_blocks);
+}
+
+bool use_sage_target_mask_sentinel(const QwenModelSet& models, const RuntimeConfig& config)
+{
+#if NCNN_VULKAN
+    return config.use_vulkan_compute
+        && models.transformer_blocks
+        && !models.transformer_controlnet
+        && qwen_sage_attention_available(models.transformer_blocks->vulkan_device(), models.transformer_blocks->opt);
+#else
+    (void)models;
+    (void)config;
+    return false;
+#endif
+}
+
+bool make_modulation_rows(const ncnn::Mat& source, int source_row, int rows, std::array<ncnn::Mat, 4>& expanded, bool row_broadcast = false)
 {
     if (source.dims != 2 || source.w != kModulationDim || source.h != 2 || source.elempack != 1 || source.elembits() != 32 || source_row < 0 || source_row >= source.h || rows <= 0)
         return false;
+    const int out_rows = row_broadcast ? 1 : rows;
     for (int part = 0; part < 4; part++)
     {
-        expanded[part].create(kHiddenDim, rows);
+        expanded[part].create(kHiddenDim, out_rows);
         if (expanded[part].empty())
             return false;
-        for (int row = 0; row < rows; row++)
+        for (int row = 0; row < out_rows; row++)
             std::memcpy(expanded[part].row(row), source.row(source_row) + (size_t)part * kHiddenDim, (size_t)kHiddenDim * sizeof(float));
     }
     return true;
@@ -132,10 +165,18 @@ bool crop_square_prefix(const ncnn::Mat& source, int prefix_tokens, ncnn::Mat& o
     return true;
 }
 
-bool make_target_mask(int prefix_tokens, int target_tokens, ncnn::Mat& mask)
+bool make_target_mask(int prefix_tokens, int target_tokens, ncnn::Mat& mask, bool sage_sentinel = false)
 {
     if (prefix_tokens <= 0 || target_tokens <= 0)
         return false;
+    if (sage_sentinel)
+    {
+        mask.create(1);
+        if (mask.empty())
+            return false;
+        mask.fill(0.f);
+        return true;
+    }
     mask.create(prefix_tokens + target_tokens, target_tokens);
     if (mask.empty())
         return false;
@@ -275,17 +316,18 @@ bool make_edit_rope(const std::vector<int>& image_ids, const std::vector<Transfo
     return true;
 }
 
-bool make_edit_attention_mask(const std::vector<int>& image_ids, ncnn::Mat& mask)
+bool make_edit_attention_mask(const std::vector<int>& image_ids, int prefix_tokens, ncnn::Mat& mask)
 {
-    const int sequence = (int)image_ids.size();
-    mask.create(sequence, sequence);
+    if (prefix_tokens <= 0 || prefix_tokens > (int)image_ids.size())
+        return false;
+    mask.create(prefix_tokens, prefix_tokens);
     if (mask.empty())
         return false;
     mask.fill(-1.0e30f);
-    for (int q = 0; q < sequence; q++)
+    for (int q = 0; q < prefix_tokens; q++)
     {
         float* row = mask.row(q);
-        for (int k = 0; k < sequence; k++)
+        for (int k = 0; k < prefix_tokens; k++)
         {
             const bool same_image = image_ids[q] >= 0 && image_ids[q] == image_ids[k];
             if (k <= q || same_image)
@@ -518,7 +560,7 @@ bool QwenTransformer::prepare_prefix(const ncnn::Mat& hidden, const ncnn::Mat& m
     if (!models_.transformer_blocks || prefix_tokens_ <= 0 || !valid_hidden(hidden, prefix_tokens_)
         || !is_matrix(cos, kRopeDim, prefix_tokens_) || !is_matrix(sin, kRopeDim, prefix_tokens_)
         || !is_matrix(mask, prefix_tokens_, prefix_tokens_)
-        || !make_modulation_rows(modulation, 1, prefix_tokens_, prefix_modulation))
+        || !make_modulation_rows(modulation, 1, prefix_tokens_, prefix_modulation, can_broadcast_modulation(models_)))
         return false;
     if (!initialize_block_blobs())
     {
@@ -821,7 +863,7 @@ bool QwenTransformer::prepare_text_to_image(const ncnn::Mat& text, const ncnn::M
         || !crop_square_prefix(mask, text_tokens_, prefix_mask)
         || !copy_rows(cos, text_tokens_, image_tokens_, kRopeDim, target_cos_)
         || !copy_rows(sin, text_tokens_, image_tokens_, kRopeDim, target_sin_)
-        || !make_target_mask(text_tokens_, image_tokens_, target_mask_))
+        || !make_target_mask(text_tokens_, image_tokens_, target_mask_, use_sage_target_mask_sentinel(models_, config_)))
         return false;
 
     prefix_tokens_ = text_tokens_;
@@ -851,7 +893,8 @@ bool QwenTransformer::run_blocks_cpu(ncnn::Mat hidden, const std::array<ncnn::Ma
         if (ex.input(b.residual, hidden) != 0 || ex.input(b.normalized, hidden) != 0)
             return false;
         for (int i = 0; i < 4; i++)
-            if (!is_matrix(modulation[i], kHiddenDim, sequence) || ex.input(b.modulation[i], modulation[i]) != 0)
+            if ((!is_matrix(modulation[i], kHiddenDim, sequence) && !is_matrix(modulation[i], kHiddenDim, 1))
+                || ex.input(b.modulation[i], modulation[i]) != 0)
                 return false;
         if (ex.input(b.cos_q, cos) != 0 || ex.input(b.cos_k, cos) != 0 || ex.input(b.sin_q, sin) != 0 || ex.input(b.sin_k, sin) != 0 || ex.input(b.mask, mask) != 0)
             return false;
@@ -1768,7 +1811,7 @@ bool QwenTransformer::run_blocks_vulkan(ncnn::VkMat hidden, const std::array<ncn
         ncnn::VkCompute upload_cmd(net.vulkan_device());
         for (int i = 0; i < 4; i++)
         {
-            if (!is_matrix(modulation[i], kHiddenDim, sequence))
+            if (!is_matrix(modulation[i], kHiddenDim, sequence) && !is_matrix(modulation[i], kHiddenDim, 1))
                 return false;
             upload_cmd.record_upload(modulation[i], modulation_vk[i], net.opt);
             if (modulation_vk[i].empty())
@@ -1923,13 +1966,23 @@ bool QwenTransformer::run_blocks_vulkan(ncnn::VkMat hidden, const std::array<ncn
         }
     }
 
+    // Batch multiple decode blocks into one VkCompute submission when both weights and
+    // prefix KV stay resident on GPU. Each block's Extractor destructs at iteration end
+    // so VkBlobAllocator recycles intermediate slabs with automatic write barriers,
+    // keeping peak VRAM flat while cutting CPU-GPU sync bubbles by 4x.
+    const bool batch_submit = !prefill && !config_.use_kvcache_in_host_memory && !config_.use_weights_in_host_memory;
+    constexpr int kBatchBlocks = 4;
+    std::unique_ptr<ncnn::VkCompute> cmd_holder;
+
     // release each block's temporary activations after its command completes
     for (int block = 0; block < kTransformerBlocks; block++)
     {
         const BlockBlobs& b = block_blobs_[block];
         LayerCache& cache = prefix_cache_[block];
         const bool layer_in_host = is_layer_in_host(block);
-        ncnn::VkCompute cmd(net.vulkan_device());
+        if (!cmd_holder)
+            cmd_holder.reset(new ncnn::VkCompute(net.vulkan_device()));
+        ncnn::VkCompute& cmd = *cmd_holder;
         ncnn::Extractor ex = net.create_extractor();
         // Under INT8 prefix KV, prefill's BF16 KV output is transient (quantized immediately),
         // so allocate it from decode_kvcache_vkallocator_ for single-layer slab reuse.
@@ -2053,8 +2106,13 @@ bool QwenTransformer::run_blocks_vulkan(ncnn::VkMat hidden, const std::array<ncn
                 cache.value_vk = value_cache;
             }
         }
-        if (cmd.submit_and_wait() != 0)
-            return false;
+        const bool flush = !batch_submit || ((block + 1) % kBatchBlocks == 0) || (block + 1 == kTransformerBlocks);
+        if (flush)
+        {
+            if (cmd.submit_and_wait() != 0)
+                return false;
+            cmd_holder.reset();
+        }
         hidden = next;
     }
     output = hidden;
@@ -2089,7 +2147,7 @@ bool QwenTransformer::run_target(const ncnn::Mat& latents, float timestep, ncnn:
     std::array<ncnn::Mat, 4> target_modulation;
     ncnn::Mat target_temb;
     if (!run_time_condition(timestep, modulation, temb)
-        || !make_modulation_rows(modulation, 0, image_tokens_, target_modulation)
+        || !make_modulation_rows(modulation, 0, image_tokens_, target_modulation, can_broadcast_modulation(models_))
         || !expand_temb_row(temb, 0, image_tokens_, target_temb))
         return false;
 
@@ -2209,8 +2267,8 @@ bool QwenTransformer::prepare_edit(const ncnn::Mat& condition_latents, const ncn
     const int prefix_tokens = sequence - image_tokens_;
     ncnn::Mat edit_cos;
     ncnn::Mat edit_sin;
-    ncnn::Mat edit_mask;
-    if (prefix_tokens <= 0 || !make_edit_rope(image_ids, image_shapes, edit_cos, edit_sin) || !make_edit_attention_mask(image_ids, edit_mask))
+    ncnn::Mat prefix_mask;
+    if (prefix_tokens <= 0 || !make_edit_rope(image_ids, image_shapes, edit_cos, edit_sin) || !make_edit_attention_mask(image_ids, prefix_tokens, prefix_mask))
         return false;
 
     joint_rows_.clear();
@@ -2249,21 +2307,18 @@ bool QwenTransformer::prepare_edit(const ncnn::Mat& condition_latents, const ncn
     ncnn::Mat temb;
     ncnn::Mat prefix_cos;
     ncnn::Mat prefix_sin;
-    ncnn::Mat prefix_mask;
     if (!run_time_condition(first_timestep, modulation, temb)
         || !copy_rows(edit_cos, 0, prefix_tokens, kRopeDim, prefix_cos)
         || !copy_rows(edit_sin, 0, prefix_tokens, kRopeDim, prefix_sin)
-        || !crop_square_prefix(edit_mask, prefix_tokens, prefix_mask)
         || !copy_rows(edit_cos, prefix_tokens, image_tokens_, kRopeDim, target_cos_)
         || !copy_rows(edit_sin, prefix_tokens, image_tokens_, kRopeDim, target_sin_)
-        || !make_target_mask(prefix_tokens, image_tokens_, target_mask_))
+        || !make_target_mask(prefix_tokens, image_tokens_, target_mask_, use_sage_target_mask_sentinel(models_, config_)))
         return false;
 
     combined_hidden.release();
     prefix_tokens_ = prefix_tokens;
     target_row_begin_ = prefix_tokens;
     joint_tokens_ = sequence;
-    edit_mask.release();
     edit_cos.release();
     edit_sin.release();
     if (models_.transformer_controlnet)
