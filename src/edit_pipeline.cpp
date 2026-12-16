@@ -1189,6 +1189,20 @@ bool QwenImageEditPipeline::generate(const EditRequest& request, EditTimings* ti
         return false;
     }
 
+    // On <=12GB GPUs (<14 GiB budget), proactively release GPU-resident prefix KV cache
+    // before decoding high-resolution (>1.2M px, e.g. 1088x1920) outputs so Windows WDDM
+    // does not silently page 2K VAE feature maps over PCIe (60s+ slowdown).
+    const uint64_t output_pixels = static_cast<uint64_t>(std::max(0, request.width))
+        * static_cast<uint64_t>(std::max(0, request.height));
+    if (cached_prefill_ && !config_.use_kvcache_in_host_memory
+        && config_.gpu_memory_budget < (14ULL * 1024 * 1024 * 1024)
+        && output_pixels > 1200000ULL)
+    {
+        log_message(LogLevel::Info, "edit", "releasing GPU prefill_cache before %dx%d VAE decode on <=12GB GPU",
+            request.width, request.height);
+        clear_prefill_cache();
+    }
+
     if (!models().load_vae_decoder(paths_, config_))
     {
         fprintf(stderr, "edit VAE decoder graph load failed\n");
