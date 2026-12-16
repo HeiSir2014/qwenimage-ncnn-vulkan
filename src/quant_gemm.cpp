@@ -1446,6 +1446,7 @@ layout (push_constant) uniform parameter
     int M;
     int N;
     int K;
+    int group_m;
 } p;
 
 // 64 rows x 20 ints (80 bytes, 64 active + 16 pad) = 5,120 B (reused as C_scratch in epilogue)
@@ -1477,11 +1478,12 @@ void main()
     const int sg_m = sg_id >> 1;
     const int sg_n = sg_id & 1;
 
-    // L2-cache tile swizzling: group 8 M-tiles per N-column so co-scheduled SMs reuse B weights in L2
+    // L2-cache tile swizzling: group M-tiles per N-column so co-scheduled SMs reuse B weights in L2
+    // group_m is chosen on the host to fit the GPU's L2 size / problem M
     const int num_m = int(gl_NumWorkGroups.y);
     const int num_n = int(gl_NumWorkGroups.x);
     const int linear_id = int(gl_WorkGroupID.y) * num_n + int(gl_WorkGroupID.x);
-    const int GROUP_M = 8;
+    const int GROUP_M = max(p.group_m, 1);
     const int group_size = GROUP_M * num_n;
     const int group_id = linear_id / group_size;
     const int first_m = group_id * GROUP_M;
@@ -1686,6 +1688,7 @@ layout (push_constant) uniform parameter
     int M;
     int N;
     int K;
+    int group_m;
 } p;
 
 // 64 rows x 20 ints (80 bytes, 64 active + 16 pad) = 5,120 B (reused as C_scratch in epilogue)
@@ -1702,11 +1705,12 @@ void main()
     const int sg_m = sg_id >> 1; // 0..1 (2 rows of 32 = 64)
     const int sg_n = sg_id & 1;  // 0..1 (2 cols of 64 = 128)
 
-    // L2-cache tile swizzling: group 8 M-tiles per N-column so co-scheduled SMs reuse B weights in L2
+    // L2-cache tile swizzling: group M-tiles per N-column so co-scheduled SMs reuse B weights in L2
+    // group_m is chosen on the host to fit the GPU's L2 size / problem M
     const int num_m = int(gl_NumWorkGroups.y);
     const int num_n = int(gl_NumWorkGroups.x);
     const int linear_id = int(gl_WorkGroupID.y) * num_n + int(gl_WorkGroupID.x);
-    const int GROUP_M = 8;
+    const int GROUP_M = max(p.group_m, 1);
     const int group_size = GROUP_M * num_n;
     const int group_id = linear_id / group_size;
     const int first_m = group_id * GROUP_M;
@@ -2349,6 +2353,27 @@ static uint64_t fnv1a_64(const void* data, size_t bytes)
     return h;
 }
 
+static uint64_t smooth_inv_s_hash(const ncnn::Mat& smooth_inv_s, int K, bool& identity)
+{
+    if (smooth_inv_s.empty())
+    {
+        identity = true;
+        return 1ULL;
+    }
+    const float* inv_s = reinterpret_cast<const float*>(smooth_inv_s.data);
+    bool is_identity = true;
+    for (int k = 0; k < K; k++)
+    {
+        if (!(std::fabs(inv_s[k] - 1.0f) < 1e-6f))
+        {
+            is_identity = false;
+            break;
+        }
+    }
+    identity = is_identity;
+    return is_identity ? 1ULL : fnv1a_64(inv_s, (size_t)K * sizeof(float));
+}
+
 // Single-slot cache of the most recent dynamic activation quantization (act_i8 + act_scale).
 // Q/K/V projections share one input tensor, as do Gate/Up, so consecutive layers hit this entry
 // and skip the quant_act dispatch + barrier. Buffers are allocated from blob_vkallocator (never
@@ -2356,7 +2381,7 @@ static uint64_t fnv1a_64(const void* data, size_t bytes)
 // clear_quant_gemm_pipeline_cache(), and QuantGemm::destroy_pipeline() before any owning
 // allocator is destroyed. Holding bottom_blob keeps the input allocation live so its
 // (data, offset) identity cannot be recycled into a different tensor between cache checks.
-struct ActQuantCacheEntry
+struct ActQuantCache
 {
     const ncnn::VulkanDevice* vkdev = nullptr;
     ncnn::VkAllocator* allocator = nullptr;
@@ -2376,28 +2401,35 @@ struct ActQuantCacheEntry
 
 // Allocated lazily on the heap so VkMat destructors never run during static teardown.
 static std::mutex g_act_quant_cache_mu;
-static ActQuantCacheEntry* g_act_quant_cache = nullptr;
+static ActQuantCache* g_act_quant_cache = nullptr;
 
-static void clear_act_quant_cache()
+static void reset_act_quant_cache(ActQuantCache& e)
+{
+    e.bottom_blob.release();
+    e.act_i8.release();
+    e.act_scale.release();
+    e.vkdev = nullptr;
+    e.allocator = nullptr;
+    e.cmd = nullptr;
+    e.buf_data = nullptr;
+    e.buf_offset = 0;
+    e.M = 0;
+    e.K = 0;
+    e.elempack = 0;
+    e.elemsize = 0;
+    e.smooth_hash = 0;
+    e.pending_after = 0;
+}
+
+static void clear_act_quant_cache(const ncnn::VulkanDevice* only_vkdev = nullptr)
 {
     std::lock_guard<std::mutex> lock(g_act_quant_cache_mu);
     if (!g_act_quant_cache)
         return;
-    ActQuantCacheEntry* e = g_act_quant_cache;
-    e->bottom_blob.release();
-    e->act_i8.release();
-    e->act_scale.release();
-    e->vkdev = nullptr;
-    e->allocator = nullptr;
-    e->cmd = nullptr;
-    e->buf_data = nullptr;
-    e->buf_offset = 0;
-    e->M = 0;
-    e->K = 0;
-    e->elempack = 0;
-    e->elemsize = 0;
-    e->smooth_hash = 0;
-    e->pending_after = 0;
+    if (only_vkdev && g_act_quant_cache->vkdev != only_vkdev)
+        return;
+    ActQuantCache* e = g_act_quant_cache;
+    reset_act_quant_cache(*e);
     delete e;
     g_act_quant_cache = nullptr;
 }
@@ -2413,7 +2445,7 @@ QuantGemm::QuantGemm()
     , pipeline_quant_act_(nullptr), pipeline_quant_act_pack4_(nullptr)
     , pipeline_calib_(nullptr), pipeline_calib_pack4_(nullptr)
     , use_coopmat_(false), use_w8a8_int8_(false), use_w4a8_int8_(false)
-    , has_smooth_(false), smooth_is_identity_(true), smooth_hash_(0), calib_enabled_(false)
+    , has_smooth_(false), smooth_is_identity_(true), smooth_hash_(1), calib_enabled_(false)
 #endif
 {
     one_blob_only = true;
@@ -2497,23 +2529,9 @@ int QuantGemm::load_model(const ncnn::ModelBin& mb)
         return -100;
 #if NCNN_VULKAN
     smooth_is_identity_ = true;
-    smooth_hash_ = 0;
-    if ((qtype_ == kQTypeQ4_SQ || qtype_ == kQTypeQ8_SQ) && !smooth_inv_s_.empty())
-    {
-        const float* inv_s = reinterpret_cast<const float*>(smooth_inv_s_.data);
-        bool identity = true;
-        for (int k = 0; k < K_; k++)
-        {
-            if (!(std::fabs(inv_s[k] - 1.0f) < 1e-6f))
-            {
-                identity = false;
-                break;
-            }
-        }
-        smooth_is_identity_ = identity;
-        if (!identity)
-            smooth_hash_ = fnv1a_64(inv_s, (size_t)K_ * sizeof(float));
-    }
+    smooth_hash_ = 1ULL;
+    if (qtype_ == kQTypeQ4_SQ || qtype_ == kQTypeQ8_SQ)
+        smooth_hash_ = smooth_inv_s_hash(smooth_inv_s_, K_, smooth_is_identity_);
 #endif
     return 0;
 }
@@ -2925,7 +2943,8 @@ int QuantGemm::create_pipeline(const ncnn::Option& opt)
 
 int QuantGemm::destroy_pipeline(const ncnn::Option& opt)
 {
-    clear_act_quant_cache();
+    if (vkdev)
+        clear_act_quant_cache(vkdev);
     if (calib_enabled_ && !calib_max_vk_.empty() && vkdev)
     {
         const char* path = env_calib_out_path();
@@ -3088,6 +3107,15 @@ int QuantGemm::upload_model(ncnn::VkTransfer& cmd, const ncnn::Option& opt)
         smooth_inv_s_vk_.release();
         return -100;
     }
+    if (has_smooth_ && !smooth_inv_s_.empty())
+    {
+        smooth_hash_ = smooth_inv_s_hash(smooth_inv_s_, K_, smooth_is_identity_);
+    }
+    else
+    {
+        smooth_is_identity_ = true;
+        smooth_hash_ = 1ULL;
+    }
     if (opt.lightmode)
     {
         qdata_.release();
@@ -3147,10 +3175,12 @@ int QuantGemm::forward(const ncnn::VkMat& bottom_blob, ncnn::VkMat& top_blob, nc
 
         ncnn::VkMat act_i8;
         ncnn::VkMat act_scale;
+        const bool cache_allowed = !calib_enabled_;
         bool cache_hit = false;
+        if (cache_allowed)
         {
             std::lock_guard<std::mutex> lock(g_act_quant_cache_mu);
-            ActQuantCacheEntry* e = g_act_quant_cache;
+            ActQuantCache* e = g_act_quant_cache;
             if (e && e->vkdev == vkdev && e->allocator == act_alloc
                 && e->cmd == &cmd
                 && e->buf_data == bottom_blob.data
@@ -3168,6 +3198,12 @@ int QuantGemm::forward(const ncnn::VkMat& bottom_blob, ncnn::VkMat& top_blob, nc
 
         if (!cache_hit)
         {
+            if (cache_allowed)
+            {
+                std::lock_guard<std::mutex> lock(g_act_quant_cache_mu);
+                if (g_act_quant_cache)
+                    reset_act_quant_cache(*g_act_quant_cache);
+            }
             act_i8.create(M * (K_ / 4), 4u, 1, act_alloc);
             act_scale.create(M, 4u, 1, act_alloc);
             if (act_i8.empty() || act_scale.empty())
@@ -3202,10 +3238,21 @@ int QuantGemm::forward(const ncnn::VkMat& bottom_blob, ncnn::VkMat& top_blob, nc
         if (use_w4a8_int8_)
             bindings[5] = sub_scales_vk_;
 
-        std::vector<ncnn::vk_constant_type> constants(3);
+        // Adaptive L2 tile swizzle depth:
+        // small M (decode / image tokens) -> 2; 8-12GB / low-SMEM GPUs -> 4; large-L2 GPUs -> 8.
+        int group_m = 2;
+        if (M > 512)
+        {
+            const uint32_t heap_budget_mb = vkdev->get_heap_budget();
+            const uint32_t max_smem = vkdev->info.max_shared_memory_size();
+            group_m = (heap_budget_mb <= 13000 || max_smem <= 32768) ? 4 : 8;
+        }
+
+        std::vector<ncnn::vk_constant_type> constants(4);
         constants[0].i = M;
         constants[1].i = N_;
         constants[2].i = K_;
+        constants[3].i = group_m;
 
         ncnn::VkMat dispatcher;
         dispatcher.w = ((N_ + 127) / 128) * 128;
@@ -3213,12 +3260,15 @@ int QuantGemm::forward(const ncnn::VkMat& bottom_blob, ncnn::VkMat& top_blob, nc
         dispatcher.c = 1;
         cmd.record_pipeline(pipe, bindings, constants, dispatcher);
 
-        if (!cache_hit)
+        const size_t act_elems = (size_t)M * (size_t)K_;
+        if (!cache_hit && cache_allowed
+            && bottom_blob.buffer() != VK_NULL_HANDLE
+            && act_elems <= (size_t)64 * 1024 * 1024)
         {
             std::lock_guard<std::mutex> lock(g_act_quant_cache_mu);
             if (!g_act_quant_cache)
-                g_act_quant_cache = new ActQuantCacheEntry();
-            ActQuantCacheEntry& e = *g_act_quant_cache;
+                g_act_quant_cache = new ActQuantCache();
+            ActQuantCache& e = *g_act_quant_cache;
             e.vkdev = vkdev;
             e.allocator = act_alloc;
             e.cmd = &cmd;
