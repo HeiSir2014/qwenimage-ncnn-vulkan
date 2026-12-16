@@ -428,17 +428,62 @@ bool QwenModelSet::load_text_encoder(const ModelPaths& paths, const RuntimeConfi
 
     const auto t0 = std::chrono::steady_clock::now();
     unload_text_encoder();
-    text_encoder.reset(new ncnn::Net());
     // In multimodal edit mode (~1000-2000 tokens), prefer Device VRAM for text_encoder
     // (edit_pipeline unloads it immediately after encoding on <18GB cards) so 12GB GPUs
     // avoid slow PCIe streaming over long sequences while T2I stays host-backed.
     RuntimeConfig load_cfg = config;
     if (edit_mode)
         load_cfg.keep_resident = false;
+#if NCNN_VULKAN
+    if (load_cfg.use_vulkan_compute && ncnn::get_gpu_count() > 0)
+    {
+        int dev = load_cfg.vulkan_device_index;
+        if (dev < 0 || dev >= ncnn::get_gpu_count())
+            dev = ncnn::get_default_gpu_index();
+        const ncnn::VulkanDevice* vkdev = ncnn::get_gpu_device(dev);
+        uint64_t live_free = 0;
+        std::error_code fsec;
+        const uint64_t te_bytes = static_cast<uint64_t>(std::filesystem::file_size(text_files.bin, fsec));
+        const uint64_t need_bytes = (fsec ? 0ULL : te_bytes) + (1024ULL * 1024 * 1024);
+        if (vkdev && get_gpu_live_free_memory(vkdev, live_free) && live_free < need_bytes)
+        {
+            if (transformer_blocks || vision_encoder || vae_decoder || vae_encoder)
+            {
+                log_message(LogLevel::Info, "model",
+                            "evicting resident modules before text_encoder load (live_free=%lluMB < need=%lluMB)",
+                            static_cast<unsigned long long>(live_free / (1024ULL * 1024)),
+                            static_cast<unsigned long long>(need_bytes / (1024ULL * 1024)));
+                unload_transformer();
+                unload_vision_encoder();
+                unload_vae_decoder();
+                unload_vae_encoder();
+            }
+        }
+    }
+#endif
+    text_encoder.reset(new ncnn::Net());
     if (!load_net(*text_encoder, text_files, load_cfg, ModelStage::TextEncoder))
     {
         unload_text_encoder();
-        return false;
+        // OOM recovery: evict any remaining resident modules and fall back to host-backed weights
+        if (transformer_blocks || vision_encoder || vae_decoder || vae_encoder)
+        {
+            unload_transformer();
+            unload_vision_encoder();
+            unload_vae_decoder();
+            unload_vae_encoder();
+        }
+        RuntimeConfig host_cfg = load_cfg;
+        host_cfg.use_weights_in_host_memory = true;
+        host_cfg.low_vram = 1;
+        log_message(LogLevel::Warn, "model",
+                    "text_encoder VRAM load failed; retrying with host-backed weights");
+        text_encoder.reset(new ncnn::Net());
+        if (!load_net(*text_encoder, text_files, host_cfg, ModelStage::TextEncoder))
+        {
+            unload_text_encoder();
+            return false;
+        }
     }
 #if NCNN_VULKAN
     set_stage_vkallocators(*text_encoder, text_encoder_blob_vkallocator, text_encoder_staging_vkallocator);

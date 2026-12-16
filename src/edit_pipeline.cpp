@@ -734,10 +734,30 @@ bool QwenImageEditPipeline::generate(const EditRequest& request, EditTimings* ti
             || text_transformer_exceeds_vram);
     if (evict_before_edit_text)
     {
+        cached_prefill_.reset();
         models().unload_transformer();
         models().unload_vision_encoder();
         models().unload_vae_decoder();
     }
+#if NCNN_VULKAN
+    else if (!request.encode_only && config_.use_vulkan_compute && ncnn::get_gpu_count() > 0 && cached_prefill_)
+    {
+        int dev = config_.vulkan_device_index;
+        if (dev < 0 || dev >= ncnn::get_gpu_count())
+            dev = ncnn::get_default_gpu_index();
+        const ncnn::VulkanDevice* vkdev = ncnn::get_gpu_device(dev);
+        uint64_t live_free = 0;
+        const uint64_t need_bytes = text_weights + (1024ULL * 1024 * 1024);
+        if (vkdev && get_gpu_live_free_memory(vkdev, live_free) && live_free < need_bytes)
+        {
+            log_message(LogLevel::Info, "edit",
+                        "releasing GPU prefill_cache before text_encoder load (live_free=%lluMB < need=%lluMB)",
+                        static_cast<unsigned long long>(live_free / (1024ULL * 1024)),
+                        static_cast<unsigned long long>(need_bytes / (1024ULL * 1024)));
+            cached_prefill_.reset();
+        }
+    }
+#endif
     if (!models().load_text_encoder(paths_, config_, true))
     {
         fprintf(stderr, "edit text encoder graph load failed\n");
