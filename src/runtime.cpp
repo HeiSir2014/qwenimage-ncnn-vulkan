@@ -147,6 +147,42 @@ bool has_separate_host_heap(const ncnn::VulkanDevice* vkdev)
     }
     return false;
 }
+
+bool get_gpu_live_free_memory(const ncnn::VulkanDevice* vkdev, uint64_t& live_free_bytes)
+{
+    live_free_bytes = 0;
+    if (!vkdev || !vkdev->info.support_VK_EXT_memory_budget() || !ncnn::vkGetPhysicalDeviceMemoryProperties2KHR)
+        return false;
+
+    const VkPhysicalDeviceMemoryProperties& mem_props = vkdev->info.physicalDeviceMemoryProperties();
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT budget_props = {};
+    budget_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT;
+    VkPhysicalDeviceMemoryProperties2KHR props2 = {};
+    props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2_KHR;
+    props2.pNext = &budget_props;
+    ncnn::vkGetPhysicalDeviceMemoryProperties2KHR(vkdev->info.physical_device(), &props2);
+
+    uint64_t max_device_local_size = 0;
+    uint32_t heap_idx = 0;
+    bool found = false;
+    for (uint32_t i = 0; i < mem_props.memoryHeapCount; i++)
+    {
+        if ((mem_props.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+            && mem_props.memoryHeaps[i].size > max_device_local_size)
+        {
+            max_device_local_size = mem_props.memoryHeaps[i].size;
+            heap_idx = i;
+            found = true;
+        }
+    }
+    if (!found)
+        return false;
+
+    live_free_bytes = budget_props.heapBudget[heap_idx] > budget_props.heapUsage[heap_idx]
+        ? (budget_props.heapBudget[heap_idx] - budget_props.heapUsage[heap_idx])
+        : 0;
+    return true;
+}
 #endif
 
 namespace {

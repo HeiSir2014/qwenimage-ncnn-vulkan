@@ -91,6 +91,9 @@ bool configure_auto_low_vram(RuntimeConfig& config, int width, int height, int p
 #if NCNN_VULKAN
 bool has_separate_host_heap(const ncnn::VulkanDevice* vkdev);
 uint64_t get_gpu_memory_budget(const RuntimeConfig& config, const ncnn::VulkanDevice* vkdev);
+// Query live free DEVICE_LOCAL VRAM via VK_EXT_memory_budget (heapBudget - heapUsage).
+// Returns true when the extension is supported and live_free_bytes is populated.
+bool get_gpu_live_free_memory(const ncnn::VulkanDevice* vkdev, uint64_t& live_free_bytes);
 #endif
 
 ncnn::Option make_ncnn_option(const RuntimeConfig& config, ModelStage stage);

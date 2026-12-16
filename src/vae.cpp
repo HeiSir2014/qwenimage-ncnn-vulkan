@@ -68,30 +68,9 @@ bool crop_mat(const ncnn::Mat& source, int top, int bottom, int left, int right,
 uint64_t get_available_vae_memory(const ncnn::Net& net, const RuntimeConfig& config, bool encoder = false)
 {
     const ncnn::VulkanDevice* vkdev = net.vulkan_device();
-    if (config.keep_resident && vkdev->info.support_VK_EXT_memory_budget() && ncnn::vkGetPhysicalDeviceMemoryProperties2KHR)
+    uint64_t live_free = 0;
+    if (config.keep_resident && get_gpu_live_free_memory(vkdev, live_free))
     {
-        const VkPhysicalDeviceMemoryProperties& mem_props = vkdev->info.physicalDeviceMemoryProperties();
-        VkPhysicalDeviceMemoryBudgetPropertiesEXT budget_props = {};
-        budget_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT;
-        VkPhysicalDeviceMemoryProperties2KHR props2 = {};
-        props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2_KHR;
-        props2.pNext = &budget_props;
-        ncnn::vkGetPhysicalDeviceMemoryProperties2KHR(vkdev->info.physical_device(), &props2);
-
-        uint64_t max_device_local_size = 0;
-        uint32_t heap_idx = 0;
-        for (uint32_t i = 0; i < mem_props.memoryHeapCount; i++)
-        {
-            if ((mem_props.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
-                && mem_props.memoryHeaps[i].size > max_device_local_size)
-            {
-                max_device_local_size = mem_props.memoryHeaps[i].size;
-                heap_idx = i;
-            }
-        }
-        const uint64_t live_free = budget_props.heapBudget[heap_idx] > budget_props.heapUsage[heap_idx]
-            ? (budget_props.heapBudget[heap_idx] - budget_props.heapUsage[heap_idx])
-            : 0;
         // Leave 256 MiB safety margin for driver / swapchain headroom
         const uint64_t margin = 256ull * 1024 * 1024;
         return live_free > margin ? (live_free - margin) : 0;

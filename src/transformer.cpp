@@ -1966,11 +1966,15 @@ bool QwenTransformer::run_blocks_vulkan(ncnn::VkMat hidden, const std::array<ncn
         }
     }
 
-    // Batch multiple decode blocks into one VkCompute submission when both weights and
-    // prefix KV stay resident on GPU. Each block's Extractor destructs at iteration end
-    // so VkBlobAllocator recycles intermediate slabs with automatic write barriers,
-    // keeping peak VRAM flat while cutting CPU-GPU sync bubbles by 4x.
-    const bool batch_submit = !prefill && !config_.use_kvcache_in_host_memory && !config_.use_weights_in_host_memory;
+    // Dynamically sense live free VRAM to pick safe decode batching depth:
+    // batch 4 blocks per VkCompute when ample VRAM headroom (>= 2 GiB) is available to cut
+    // CPU-GPU sync bubbles by 4x, and fall back to 1-block flush under tight VRAM pressure
+    // so intermediate slabs recycle immediately without tripping WDDM PCIe paging.
+    uint64_t live_free_vram = 0;
+    const bool has_ample_headroom = !get_gpu_live_free_memory(net.vulkan_device(), live_free_vram)
+        || live_free_vram >= (2048ULL * 1024 * 1024);
+    const bool batch_submit = !prefill && !config_.use_kvcache_in_host_memory
+        && !config_.use_weights_in_host_memory && has_ample_headroom;
     constexpr int kBatchBlocks = 4;
     std::unique_ptr<ncnn::VkCompute> cmd_holder;
 
