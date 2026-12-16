@@ -1,6 +1,7 @@
 // qwen-image implemented with ncnn library
 
 #pragma once
+#include <functional>
 #include <memory>
 #include <string>
 
@@ -59,6 +60,9 @@ struct QwenModelSet
     void unload_vae_encoder();
     void unload_vae_decoder();
     void unload_transformer();
+    // Invoked immediately before transformer graphs/VkAllocators are released so
+    // pipelines holding GPU prefill KV caches (VkMat) can release them safely first.
+    std::function<void()> on_before_unload_transformer;
     void clear_transformer_workspace() const;
     void unload_all();
     bool has_loaded_models() const;

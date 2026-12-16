@@ -101,12 +101,21 @@ struct EditTimings
 class QwenImageEditPipeline
 {
 public:
+    ~QwenImageEditPipeline()
+    {
+        if (models_ptr_)
+            models_ptr_->on_before_unload_transformer = nullptr;
+        cached_prefill_.reset();
+    }
     bool load(const std::string& model_dir, RuntimeConfig config, std::string* error = nullptr);
     bool generate(const EditRequest& request, EditTimings* timings = nullptr);
     void set_shared_models(std::shared_ptr<QwenModelSet> shared)
     {
+        if (models_ptr_)
+            models_ptr_->on_before_unload_transformer = nullptr;
         clear_condition_cache();
         models_ptr_ = shared ? std::move(shared) : std::make_shared<QwenModelSet>();
+        models_ptr_->on_before_unload_transformer = [this]() { cached_prefill_.reset(); };
     }
     bool has_cached_condition(const std::string& key) const
     {

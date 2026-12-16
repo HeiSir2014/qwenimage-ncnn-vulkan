@@ -435,16 +435,17 @@ bool QwenModelSet::load_text_encoder(const ModelPaths& paths, const RuntimeConfi
     if (edit_mode)
         load_cfg.keep_resident = false;
 #if NCNN_VULKAN
-    if (load_cfg.use_vulkan_compute && ncnn::get_gpu_count() > 0)
+    std::error_code fsec;
+    const uint64_t te_bytes = static_cast<uint64_t>(std::filesystem::file_size(text_files.bin, fsec));
+    const bool file_exists = !fsec && te_bytes > 0;
+    if (load_cfg.use_vulkan_compute && !load_cfg.use_weights_in_host_memory && ncnn::get_gpu_count() > 0)
     {
         int dev = load_cfg.vulkan_device_index;
         if (dev < 0 || dev >= ncnn::get_gpu_count())
             dev = ncnn::get_default_gpu_index();
         const ncnn::VulkanDevice* vkdev = ncnn::get_gpu_device(dev);
         uint64_t live_free = 0;
-        std::error_code fsec;
-        const uint64_t te_bytes = static_cast<uint64_t>(std::filesystem::file_size(text_files.bin, fsec));
-        const uint64_t need_bytes = (fsec ? 0ULL : te_bytes) + (1024ULL * 1024 * 1024);
+        const uint64_t need_bytes = (file_exists ? te_bytes : 0ULL) + (1024ULL * 1024 * 1024);
         if (vkdev && get_gpu_live_free_memory(vkdev, live_free) && live_free < need_bytes)
         {
             if (transformer_blocks || vision_encoder || vae_decoder || vae_encoder)
@@ -465,23 +466,32 @@ bool QwenModelSet::load_text_encoder(const ModelPaths& paths, const RuntimeConfi
     if (!load_net(*text_encoder, text_files, load_cfg, ModelStage::TextEncoder))
     {
         unload_text_encoder();
-        // OOM recovery: evict any remaining resident modules and fall back to host-backed weights
-        if (transformer_blocks || vision_encoder || vae_decoder || vae_encoder)
+#if NCNN_VULKAN
+        if (!load_cfg.use_weights_in_host_memory && file_exists)
         {
-            unload_transformer();
-            unload_vision_encoder();
-            unload_vae_decoder();
-            unload_vae_encoder();
+            // OOM recovery: evict any remaining resident modules and fall back to host-backed weights
+            if (transformer_blocks || vision_encoder || vae_decoder || vae_encoder)
+            {
+                unload_transformer();
+                unload_vision_encoder();
+                unload_vae_decoder();
+                unload_vae_encoder();
+            }
+            RuntimeConfig host_cfg = load_cfg;
+            host_cfg.use_weights_in_host_memory = true;
+            host_cfg.low_vram = 1;
+            log_message(LogLevel::Warn, "model",
+                        "text_encoder VRAM load failed; retrying with host-backed weights");
+            text_encoder.reset(new ncnn::Net());
+            if (!load_net(*text_encoder, text_files, host_cfg, ModelStage::TextEncoder))
+            {
+                unload_text_encoder();
+                return false;
+            }
         }
-        RuntimeConfig host_cfg = load_cfg;
-        host_cfg.use_weights_in_host_memory = true;
-        host_cfg.low_vram = 1;
-        log_message(LogLevel::Warn, "model",
-                    "text_encoder VRAM load failed; retrying with host-backed weights");
-        text_encoder.reset(new ncnn::Net());
-        if (!load_net(*text_encoder, text_files, host_cfg, ModelStage::TextEncoder))
+        else
+#endif
         {
-            unload_text_encoder();
             return false;
         }
     }
@@ -501,6 +511,33 @@ bool QwenModelSet::load_vision_encoder(const ModelPaths& paths, const RuntimeCon
         return true;
     const auto t0 = std::chrono::steady_clock::now();
     unload_vision_encoder();
+#if NCNN_VULKAN
+    if (config.use_vulkan_compute && !config.use_weights_in_host_memory && ncnn::get_gpu_count() > 0)
+    {
+        int dev = config.vulkan_device_index;
+        if (dev < 0 || dev >= ncnn::get_gpu_count())
+            dev = ncnn::get_default_gpu_index();
+        const ncnn::VulkanDevice* vkdev = ncnn::get_gpu_device(dev);
+        uint64_t live_free = 0;
+        std::error_code fsec;
+        const uint64_t vis_bytes = static_cast<uint64_t>(std::filesystem::file_size(paths.vision_encoder.bin, fsec));
+        const uint64_t need_bytes = (fsec ? 0ULL : vis_bytes) + (768ULL * 1024 * 1024);
+        if (vkdev && get_gpu_live_free_memory(vkdev, live_free) && live_free < need_bytes)
+        {
+            if (transformer_blocks || text_encoder || vae_decoder || vae_encoder)
+            {
+                log_message(LogLevel::Info, "model",
+                            "evicting resident modules before vision_encoder load (live_free=%lluMB < need=%lluMB)",
+                            static_cast<unsigned long long>(live_free / (1024ULL * 1024)),
+                            static_cast<unsigned long long>(need_bytes / (1024ULL * 1024)));
+                unload_transformer();
+                unload_text_encoder();
+                unload_vae_decoder();
+                unload_vae_encoder();
+            }
+        }
+    }
+#endif
     vision_encoder.reset(new ncnn::Net());
     if (!load_net(*vision_encoder, paths.vision_encoder, config,
                   ModelStage::VisionEncoder))
@@ -563,6 +600,33 @@ bool QwenModelSet::load_transformer(const ModelPaths& paths, const RuntimeConfig
 
     const auto t0 = std::chrono::steady_clock::now();
     unload_transformer();
+#if NCNN_VULKAN
+    if (config.use_vulkan_compute && !config.use_weights_in_host_memory && ncnn::get_gpu_count() > 0)
+    {
+        int dev = config.vulkan_device_index;
+        if (dev < 0 || dev >= ncnn::get_gpu_count())
+            dev = ncnn::get_default_gpu_index();
+        const ncnn::VulkanDevice* vkdev = ncnn::get_gpu_device(dev);
+        uint64_t live_free = 0;
+        std::error_code fsec;
+        const uint64_t dit_bytes = static_cast<uint64_t>(std::filesystem::file_size(paths.transformer_blocks.bin, fsec));
+        const uint64_t need_bytes = (fsec ? 0ULL : dit_bytes) + (1024ULL * 1024 * 1024);
+        if (vkdev && get_gpu_live_free_memory(vkdev, live_free) && live_free < need_bytes)
+        {
+            if (text_encoder || vision_encoder || vae_encoder || vae_decoder)
+            {
+                log_message(LogLevel::Info, "model",
+                            "evicting resident modules before transformer load (live_free=%lluMB < need=%lluMB)",
+                            static_cast<unsigned long long>(live_free / (1024ULL * 1024)),
+                            static_cast<unsigned long long>(need_bytes / (1024ULL * 1024)));
+                unload_text_encoder();
+                unload_vision_encoder();
+                unload_vae_encoder();
+                unload_vae_decoder();
+            }
+        }
+    }
+#endif
     if (!lora_path.empty())
     {
         transformer_lora.reset(new TransformerLoRA(lora_path, lora_scale));
@@ -707,6 +771,8 @@ void QwenModelSet::unload_vae_decoder()
 
 void QwenModelSet::unload_transformer()
 {
+    if (on_before_unload_transformer)
+        on_before_unload_transformer();
     // release the large block graph before the small input/output graphs
     cached_transformer_key_.clear();
     transformer_controlnet.reset();

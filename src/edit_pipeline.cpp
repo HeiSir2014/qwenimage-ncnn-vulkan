@@ -169,6 +169,7 @@ bool QwenImageEditPipeline::load(const std::string& model_dir, RuntimeConfig con
 {
     if (models_ptr_.use_count() == 1)
         models().unload_all();
+    models().on_before_unload_transformer = [this]() { cached_prefill_.reset(); };
     clear_condition_cache();
     loaded_ = false;
     model_dir_ = model_dir;
@@ -740,7 +741,7 @@ bool QwenImageEditPipeline::generate(const EditRequest& request, EditTimings* ti
         models().unload_vae_decoder();
     }
 #if NCNN_VULKAN
-    else if (!request.encode_only && config_.use_vulkan_compute && ncnn::get_gpu_count() > 0 && cached_prefill_)
+    else if (config_.use_vulkan_compute && ncnn::get_gpu_count() > 0 && cached_prefill_)
     {
         int dev = config_.vulkan_device_index;
         if (dev < 0 || dev >= ncnn::get_gpu_count())
