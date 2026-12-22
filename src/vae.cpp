@@ -14,8 +14,9 @@
 #include <string>
 
 namespace qwenimage {
-// Internal overload with an explicit decoder workspace bytes-per-pixel coefficient.
-bool get_optimal_vae_tile_size(int width, int height, uint64_t available_memory, int& tile_width, int& tile_height, uint64_t bytes_per_px);
+// Internal overloads with explicit decoder workspace bytes-per-pixel and flash-attention flags.
+bool get_optimal_vae_tile_size(int width, int height, uint64_t available_memory, int& tile_width, int& tile_height, uint64_t bytes_per_px, bool has_flash_attn);
+bool get_optimal_vae_encoder_tile_size(int width, int height, uint64_t available_memory, int& tile_width, int& tile_height, bool has_flash_attn);
 namespace {
 constexpr int kChannels = 64;
 constexpr int kVaeScale = 16;
@@ -29,14 +30,18 @@ constexpr uint64_t kDecoderBytesPerPxUnfused = 4352;
 // 3-in-1 QwenVaeNormScaleSwish fusion drops the per-layer full-resolution norm/scale buffers
 constexpr uint64_t kDecoderBytesPerPxFused = 2560;
 
-bool vae_global_workspace_fits(int width, int height, uint64_t available_memory)
+bool vae_global_workspace_fits(int width, int height, uint64_t available_memory, bool has_flash_attn = false)
 {
     if (width <= 0 || height <= 0 || width % kVaeScale || height % kVaeScale || available_memory <= kVaeReserve + kVaeWorkspaceOverhead)
         return false;
     const uint64_t tokens = (uint64_t)(width / kVaeScale) * (height / kVaeScale);
-    // both wide vae attention heads use a quadratic bf16 matrix
-    // measured decoder bottleneck workspace is 150, 908 and 3461 mib at 1024, 2048 and 3072 square
-    // this envelope also bounds the encoder global tail and avoids overflowing oversized requests
+    if (has_flash_attn)
+    {
+        // QwenVaeFlashAttention computes online-softmax in shared memory without materializing
+        // the quadratic [N, N] attention score matrix; only linear feature buffers remain.
+        return tokens <= (available_memory - kVaeReserve - kVaeWorkspaceOverhead) / 24576;
+    }
+    // Unfused SDPA materializes a quadratic bf16 attention matrix (150 / 908 / 3461 MiB at 1K / 2K / 3K).
     return tokens <= (available_memory - kVaeReserve - kVaeWorkspaceOverhead) / (2 * tokens + 24576);
 }
 
@@ -45,7 +50,17 @@ bool has_qwen_vae_norm_scale_swish(const ncnn::Net& net)
 {
     for (const ncnn::Layer* layer : net.layers())
     {
-        if (layer && layer->type == "QwenVaeNormScaleSwish")
+        if (layer && (layer->type == "QwenVaeNormScaleSwish" || layer->type == "QwenVaeAddNormScaleSwish"))
+            return true;
+    }
+    return false;
+}
+
+bool has_qwen_vae_flash_attention(const ncnn::Net& net)
+{
+    for (const ncnn::Layer* layer : net.layers())
+    {
+        if (layer && layer->type == "QwenVaeFlashAttention")
             return true;
     }
     return false;
@@ -305,9 +320,9 @@ int largest_vae_tile_crop(int length, int size, int pad)
     return largest;
 }
 
-bool vae_tiles_fit(int width, int height, int tile_width, int tile_height, uint64_t available_memory, bool encoder, uint64_t decoder_bytes_per_px)
+bool vae_tiles_fit(int width, int height, int tile_width, int tile_height, uint64_t available_memory, bool encoder, uint64_t decoder_bytes_per_px, bool has_flash_attn)
 {
-    if (!vae_global_workspace_fits(width, height, available_memory) || tile_width <= 0 || tile_height <= 0 || tile_width % kVaeScale || tile_height % kVaeScale)
+    if (!vae_global_workspace_fits(width, height, available_memory, has_flash_attn) || tile_width <= 0 || tile_height <= 0 || tile_width % kVaeScale || tile_height % kVaeScale)
         return false;
     const int pad = encoder ? kEncoderTilePadLatent : kTilePadLatent;
     // explicit tiles need the same actual clipped halo accounting as automatic tiles
@@ -328,10 +343,11 @@ bool process_vae_encoder(const ncnn::Net& net, const RuntimeConfig& config, cons
     int tile_height = automatic ? height : std::max(kVaeScale, std::min(height, requested_height / kVaeScale * kVaeScale));
     VaeWorkspace workspace(net);
 #if NCNN_VULKAN
+    const bool has_flash_attn = has_qwen_vae_flash_attention(net);
     if (workspace.blob)
     {
         const uint64_t available_memory = get_available_vae_memory(net, config, true);
-        if (automatic ? !get_optimal_vae_encoder_tile_size(width, height, available_memory, tile_width, tile_height) : !vae_tiles_fit(width, height, tile_width, tile_height, available_memory, true, kDecoderBytesPerPxUnfused))
+        if (automatic ? !get_optimal_vae_encoder_tile_size(width, height, available_memory, tile_width, tile_height, has_flash_attn) : !vae_tiles_fit(width, height, tile_width, tile_height, available_memory, true, kDecoderBytesPerPxUnfused, has_flash_attn))
         {
             fprintf(stderr, "vae encoder local tiles or global attention cannot fit available gpu memory\n");
             return false;
@@ -375,7 +391,7 @@ bool process_vae_encoder(const ncnn::Net& net, const RuntimeConfig& config, cons
     // release the frontend gpu workspace before allocating the full latent attention workspace
     workspace.clear();
 #if NCNN_VULKAN
-    if (workspace.blob && !vae_global_workspace_fits(width, height, get_available_vae_memory(net, config, true)))
+    if (workspace.blob && !vae_global_workspace_fits(width, height, get_available_vae_memory(net, config, true), has_flash_attn))
     {
         fprintf(stderr, "vae encoder global attention cannot fit available gpu memory\n");
         return false;
@@ -396,10 +412,11 @@ bool process_vae_decoder(const ncnn::Net& net, const RuntimeConfig& config, Mode
     int tile_height = automatic ? height : std::max(kVaeScale, std::min(height, requested_height / kVaeScale * kVaeScale));
 #if NCNN_VULKAN
     const uint64_t decoder_bytes_per_px = has_qwen_vae_norm_scale_swish(net) ? kDecoderBytesPerPxFused : kDecoderBytesPerPxUnfused;
+    const bool has_flash_attn = has_qwen_vae_flash_attention(net);
     if (workspace.blob)
     {
         const uint64_t available_memory = get_available_vae_memory(net, config);
-        if (automatic ? !get_optimal_vae_tile_size(width, height, available_memory, tile_width, tile_height, decoder_bytes_per_px) : !vae_tiles_fit(width, height, tile_width, tile_height, available_memory, false, decoder_bytes_per_px))
+        if (automatic ? !get_optimal_vae_tile_size(width, height, available_memory, tile_width, tile_height, decoder_bytes_per_px, has_flash_attn) : !vae_tiles_fit(width, height, tile_width, tile_height, available_memory, false, decoder_bytes_per_px, has_flash_attn))
         {
             fprintf(stderr, "vae decoder tiles or global attention cannot fit available gpu memory\n");
             return false;
@@ -428,7 +445,7 @@ bool process_vae_decoder(const ncnn::Net& net, const RuntimeConfig& config, Mode
     if (workspace.blob)
     {
         available_memory = get_available_vae_memory(net, config);
-        if (automatic ? !get_optimal_vae_tile_size(width, height, available_memory, tile_width, tile_height, decoder_bytes_per_px) : !vae_tiles_fit(width, height, tile_width, tile_height, available_memory, false, decoder_bytes_per_px))
+        if (automatic ? !get_optimal_vae_tile_size(width, height, available_memory, tile_width, tile_height, decoder_bytes_per_px, has_flash_attn) : !vae_tiles_fit(width, height, tile_width, tile_height, available_memory, false, decoder_bytes_per_px, has_flash_attn))
         {
             fprintf(stderr, "vae decoder tile cannot fit available gpu memory\n");
             return false;
@@ -449,7 +466,7 @@ bool process_vae_decoder(const ncnn::Net& net, const RuntimeConfig& config, Mode
         if (!workspace.blob)
             return false;
         available_memory = available_memory * 65 / 100;
-        if (!get_optimal_vae_tile_size(width, height, available_memory, tile_width, tile_height, decoder_bytes_per_px))
+        if (!get_optimal_vae_tile_size(width, height, available_memory, tile_width, tile_height, decoder_bytes_per_px, has_flash_attn))
         {
             fprintf(stderr, "vae decoder tile cannot fit reduced available gpu memory\n");
             return false;
@@ -463,10 +480,10 @@ bool process_vae_decoder(const ncnn::Net& net, const RuntimeConfig& config, Mode
 }
 }
 
-bool get_optimal_vae_tile_size(int width, int height, uint64_t available_memory, int& tile_width, int& tile_height, uint64_t bytes_per_px)
+bool get_optimal_vae_tile_size(int width, int height, uint64_t available_memory, int& tile_width, int& tile_height, uint64_t bytes_per_px, bool has_flash_attn)
 {
     tile_width = tile_height = 0;
-    if (!vae_global_workspace_fits(width, height, available_memory))
+    if (!vae_global_workspace_fits(width, height, available_memory, has_flash_attn))
         return false;
     // measured full-pipeline overhead outside the tile workspace is about 130 mib
     // round up to 160 mib for runtime resources and driver variation
@@ -500,13 +517,13 @@ bool get_optimal_vae_tile_size(int width, int height, uint64_t available_memory,
 
 bool get_optimal_vae_tile_size(int width, int height, uint64_t available_memory, int& tile_width, int& tile_height)
 {
-    return get_optimal_vae_tile_size(width, height, available_memory, tile_width, tile_height, kDecoderBytesPerPxUnfused);
+    return get_optimal_vae_tile_size(width, height, available_memory, tile_width, tile_height, kDecoderBytesPerPxUnfused, false);
 }
 
-bool get_optimal_vae_encoder_tile_size(int width, int height, uint64_t available_memory, int& tile_width, int& tile_height)
+bool get_optimal_vae_encoder_tile_size(int width, int height, uint64_t available_memory, int& tile_width, int& tile_height, bool has_flash_attn)
 {
     tile_width = tile_height = 0;
-    if (!vae_global_workspace_fits(width, height, available_memory))
+    if (!vae_global_workspace_fits(width, height, available_memory, has_flash_attn))
         return false;
     const uint64_t budget = available_memory - kVaeReserve;
     const std::vector<TileAxis> xs = tile_axis_candidates(width / kVaeScale, kEncoderTilePadLatent);
@@ -534,6 +551,11 @@ bool get_optimal_vae_encoder_tile_size(int width, int height, uint64_t available
             tile_height = y.size * kVaeScale;
         }
     return best_count != UINT64_MAX;
+}
+
+bool get_optimal_vae_encoder_tile_size(int width, int height, uint64_t available_memory, int& tile_width, int& tile_height)
+{
+    return get_optimal_vae_encoder_tile_size(width, height, available_memory, tile_width, tile_height, false);
 }
 
 bool QwenVaeEncoder::encode(const ncnn::Mat& rgba, ncnn::Mat& packed, int tile_width, int tile_height) const
