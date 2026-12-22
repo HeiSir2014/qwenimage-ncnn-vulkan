@@ -3,6 +3,8 @@
 #include "text_encoder.h"
 
 #include <algorithm>
+#include <atomic>
+#include <climits>
 #include <cmath>
 #include <cstring>
 #include <cstdio>
@@ -13,6 +15,14 @@
 #include <string>
 #include <vector>
 
+#include "allocator.h"
+#include "cpu.h"
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
+
 namespace qwenimage {
 namespace {
 constexpr int kHidden = 4096;
@@ -21,8 +31,10 @@ constexpr int kRopeCacheDim = kHeadDim / 2;
 
 struct TePrefixCacheEntry
 {
-    std::string model_bin;
-    bool use_vulkan = false;
+    std::string canon_model_bin;
+    uint64_t model_size = 0;
+    int64_t model_mtime = 0;
+    uint32_t storage_flags = 0;
     int kv_layers = 0;
     std::vector<int> prefix_ids;
     std::vector<ncnn::Mat> keys;
@@ -31,6 +43,33 @@ struct TePrefixCacheEntry
 
 static std::mutex g_te_prefix_cache_mu;
 static std::vector<TePrefixCacheEntry> g_te_prefix_cache;
+static std::atomic<uint64_t> g_te_tmp_seq{0};
+
+uint32_t compute_te_storage_flags(const ncnn::Option& opt)
+{
+    uint32_t flags = 0;
+    if (opt.use_vulkan_compute) flags |= 1u << 0;
+    if (opt.use_bf16_storage)   flags |= 1u << 1;
+    if (opt.use_bf16_packed)    flags |= 1u << 2;
+    if (opt.use_fp16_storage)   flags |= 1u << 3;
+    if (opt.use_fp16_packed)    flags |= 1u << 4;
+    if (opt.use_packing_layout) flags |= 1u << 5;
+    if (!opt.use_vulkan_compute)
+    {
+        // Encode CPU SDPA KV panel width so x86 SSE2/AVX/AVX-512 caches never cross-contaminate.
+        uint32_t cpu_panel = 1u;
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+        if (ncnn::cpu_support_x86_avx512())
+            cpu_panel = 16u;
+        else if (ncnn::cpu_support_x86_avx())
+            cpu_panel = 8u;
+        else
+            cpu_panel = 4u;
+#endif
+        flags |= (cpu_panel & 0xFFu) << 8;
+    }
+    return flags;
+}
 
 bool valid_mat(const ncnn::Mat& value, int width, int height, int dims = 2)
 {
@@ -130,39 +169,24 @@ uint64_t fnv1a_hash_bytes(const void* data, size_t len, uint64_t h = 14695981039
 }
 
 std::string make_te_prefix_disk_path(
-    const std::string& model_bin,
-    bool use_vulkan,
+    const std::string& canon_model_bin,
+    uint64_t model_size,
+    int64_t model_mtime,
+    uint32_t storage_flags,
     int kv_layers,
-    const std::vector<int>& prefix_ids,
-    uint64_t& model_size_out,
-    int64_t& model_mtime_out)
+    const std::vector<int>& prefix_ids)
 {
-    model_size_out = 0;
-    model_mtime_out = 0;
-    std::error_code ec;
-    const auto sz = std::filesystem::file_size(model_bin, ec);
-    if (ec || sz == 0)
+    if (canon_model_bin.empty() || model_size == 0)
         return {};
-    const auto mt = std::filesystem::last_write_time(model_bin, ec);
-    if (ec)
-        return {};
-    model_size_out = static_cast<uint64_t>(sz);
-    model_mtime_out = static_cast<int64_t>(mt.time_since_epoch().count());
 
-    // Canonicalize symlinks so sibling model packages sharing the same text_encoder.ncnn.bin
-    // hit the same ~2 MB prefix KV cache file immediately without redundant prefill.
-    std::error_code can_ec;
-    const auto canon_path = std::filesystem::weakly_canonical(model_bin, can_ec);
-    const std::string key_path = can_ec ? model_bin : canon_path.string();
-
-    uint64_t h = fnv1a_hash_bytes(key_path.data(), key_path.size());
-    h = fnv1a_hash_bytes(&model_size_out, sizeof(model_size_out), h);
-    h = fnv1a_hash_bytes(&model_mtime_out, sizeof(model_mtime_out), h);
-    const int vk_flag = use_vulkan ? 1 : 0;
-    h = fnv1a_hash_bytes(&vk_flag, sizeof(vk_flag), h);
+    uint64_t h = fnv1a_hash_bytes(canon_model_bin.data(), canon_model_bin.size());
+    h = fnv1a_hash_bytes(&model_size, sizeof(model_size), h);
+    h = fnv1a_hash_bytes(&model_mtime, sizeof(model_mtime), h);
+    h = fnv1a_hash_bytes(&storage_flags, sizeof(storage_flags), h);
     h = fnv1a_hash_bytes(&kv_layers, sizeof(kv_layers), h);
     h = fnv1a_hash_bytes(prefix_ids.data(), prefix_ids.size() * sizeof(int), h);
 
+    std::error_code ec;
     std::filesystem::path dir = std::filesystem::temp_directory_path(ec);
     if (ec)
         return {};
@@ -171,7 +195,7 @@ std::string make_te_prefix_disk_path(
     if (ec)
         return {};
     char fname[64];
-    std::snprintf(fname, sizeof(fname), "te_prefix_%016llx.qtp1", static_cast<unsigned long long>(h));
+    std::snprintf(fname, sizeof(fname), "te_prefix_%016llx.qtp2", static_cast<unsigned long long>(h));
     return (dir / fname).string();
 }
 
@@ -179,6 +203,7 @@ bool load_te_prefix_disk_cache(
     const std::string& path,
     uint64_t expect_size,
     int64_t expect_mtime,
+    uint32_t expect_storage_flags,
     int expect_layers,
     const std::vector<int>& expect_ids,
     std::vector<ncnn::Mat>& keys,
@@ -189,40 +214,73 @@ bool load_te_prefix_disk_cache(
     std::ifstream in(path, std::ios::binary);
     if (!in)
         return false;
+
+    uint64_t running_hash = 14695981039346656037ULL;
+    auto read_checked = [&](void* dst, size_t nbytes) -> bool {
+        in.read(static_cast<char*>(dst), static_cast<std::streamsize>(nbytes));
+        if (!in || static_cast<size_t>(in.gcount()) != nbytes)
+            return false;
+        running_hash = fnv1a_hash_bytes(dst, nbytes, running_hash);
+        return true;
+    };
+
     char magic[4] = {};
     uint64_t file_model_size = 0;
     int64_t file_model_mtime = 0;
+    uint32_t file_storage_flags = 0;
     int32_t file_layers = 0;
     int32_t file_prefix_len = 0;
-    in.read(magic, 4);
-    in.read(reinterpret_cast<char*>(&file_model_size), sizeof(file_model_size));
-    in.read(reinterpret_cast<char*>(&file_model_mtime), sizeof(file_model_mtime));
-    in.read(reinterpret_cast<char*>(&file_layers), sizeof(file_layers));
-    in.read(reinterpret_cast<char*>(&file_prefix_len), sizeof(file_prefix_len));
-    if (!in || std::memcmp(magic, "QTP1", 4) != 0
+    if (!read_checked(magic, 4)
+        || !read_checked(&file_model_size, sizeof(file_model_size))
+        || !read_checked(&file_model_mtime, sizeof(file_model_mtime))
+        || !read_checked(&file_storage_flags, sizeof(file_storage_flags))
+        || !read_checked(&file_layers, sizeof(file_layers))
+        || !read_checked(&file_prefix_len, sizeof(file_prefix_len)))
+        return false;
+
+    if (std::memcmp(magic, "QTP2", 4) != 0
         || file_model_size != expect_size || file_model_mtime != expect_mtime
+        || file_storage_flags != expect_storage_flags
         || file_layers != expect_layers || file_prefix_len != (int32_t)expect_ids.size())
         return false;
 
     std::vector<int> file_ids((size_t)file_prefix_len);
-    in.read(reinterpret_cast<char*>(file_ids.data()), file_ids.size() * sizeof(int));
-    if (!in || file_ids != expect_ids)
+    if (!read_checked(file_ids.data(), file_ids.size() * sizeof(int)) || file_ids != expect_ids)
         return false;
 
     auto read_mat = [&](ncnn::Mat& m) -> bool {
-        int32_t hdr[6] = {}; // dims, w, h, c, elemsize, elempack
-        in.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
-        if (!in || hdr[0] != 3 || hdr[1] <= 0 || hdr[2] <= 0 || hdr[3] <= 0
-            || hdr[4] <= 0 || hdr[5] <= 0)
+        int32_t hdr[7] = {}; // dims, w, h, c, elemsize, elempack, cstep
+        if (!read_checked(hdr, sizeof(hdr)))
             return false;
-        m.create(hdr[1], hdr[2], hdr[3], (size_t)hdr[4], hdr[5]);
-        if (m.empty())
+        const int dims = hdr[0];
+        const int w = hdr[1];
+        const int h = hdr[2];
+        const int c = hdr[3];
+        const int elemsize = hdr[4];
+        const int elempack = hdr[5];
+        const int cstep_i32 = hdr[6];
+        if (dims != 3 || w != kHeadDim || h != (int)expect_ids.size()
+            || c <= 0 || c > 64
+            || (elempack != 1 && elempack != 4 && elempack != 8 && elempack != 16)
+            || c * elempack > 64
+            || (elemsize != elempack * 2 && elemsize != elempack * 4)
+            || cstep_i32 < w * h
+            || (cstep_i32 % w) != 0)
             return false;
-        const size_t plane_bytes = (size_t)m.w * (size_t)m.h * m.elemsize;
+        const int alloc_h = cstep_i32 / w;
+        // ncnn CPU SDPA reserves up to min(h, 256) + 16 extra kvcache rows.
+        if (alloc_h < h || alloc_h > h + 272)
+            return false;
+        // Allocate with full panel-packed capacity height so m.cstep matches saved x86/Vulkan stride,
+        // then restore logical sequence length m.h = h.
+        m.create(w, alloc_h, c, (size_t)elemsize, elempack);
+        if (m.empty() || m.cstep != (size_t)cstep_i32)
+            return false;
+        m.h = h;
+        const size_t chan_bytes = (size_t)cstep_i32 * (size_t)elemsize;
         for (int q = 0; q < m.c; ++q)
         {
-            in.read(static_cast<char*>(m.channel(q).data), (std::streamsize)plane_bytes);
-            if (!in)
+            if (!read_checked(m.channel(q).data, chan_bytes))
                 return false;
         }
         return true;
@@ -235,6 +293,14 @@ bool load_te_prefix_disk_cache(
         if (!read_mat(loaded_k[l]) || !read_mat(loaded_v[l]))
             return false;
     }
+
+    uint64_t stored_hash = 0;
+    in.read(reinterpret_cast<char*>(&stored_hash), sizeof(stored_hash));
+    if (!in || in.gcount() != (std::streamsize)sizeof(stored_hash) || stored_hash != running_hash)
+        return false;
+    if (in.peek() != std::char_traits<char>::eof())
+        return false;
+
     keys = std::move(loaded_k);
     values = std::move(loaded_v);
     return true;
@@ -244,6 +310,7 @@ void save_te_prefix_disk_cache(
     const std::string& path,
     uint64_t model_size,
     int64_t model_mtime,
+    uint32_t storage_flags,
     int kv_layers,
     const std::vector<int>& prefix_ids,
     const std::vector<ncnn::Mat>& keys,
@@ -251,43 +318,71 @@ void save_te_prefix_disk_cache(
 {
     if (path.empty() || (int)keys.size() != kv_layers || (int)values.size() != kv_layers)
         return;
-    const std::string tmp_path = path + ".tmp";
+#ifdef _WIN32
+    const unsigned long pid = static_cast<unsigned long>(_getpid());
+#else
+    const unsigned long pid = static_cast<unsigned long>(getpid());
+#endif
+    const uint64_t seq = g_te_tmp_seq.fetch_add(1, std::memory_order_relaxed);
+    const std::string tmp_path = path + ".tmp." + std::to_string(pid) + "." + std::to_string(seq);
     std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
     if (!out)
         return;
-    const char magic[4] = {'Q', 'T', 'P', '1'};
-    const int32_t flayers = kv_layers;
-    const int32_t fplen = (int32_t)prefix_ids.size();
-    out.write(magic, 4);
-    out.write(reinterpret_cast<const char*>(&model_size), sizeof(model_size));
-    out.write(reinterpret_cast<const char*>(&model_mtime), sizeof(model_mtime));
-    out.write(reinterpret_cast<const char*>(&flayers), sizeof(flayers));
-    out.write(reinterpret_cast<const char*>(&fplen), sizeof(fplen));
-    out.write(reinterpret_cast<const char*>(prefix_ids.data()), (std::streamsize)(prefix_ids.size() * sizeof(int)));
 
-    auto write_mat = [&](const ncnn::Mat& m) -> bool {
-        if (m.empty() || m.dims != 3)
+    uint64_t running_hash = 14695981039346656037ULL;
+    auto write_hashed = [&](const void* src, size_t nbytes) -> bool {
+        out.write(static_cast<const char*>(src), static_cast<std::streamsize>(nbytes));
+        if (!out)
             return false;
-        const int32_t hdr[6] = {m.dims, m.w, m.h, m.c, (int32_t)m.elemsize, m.elempack};
-        out.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
-        const size_t plane_bytes = (size_t)m.w * (size_t)m.h * m.elemsize;
-        for (int q = 0; q < m.c; ++q)
-            out.write(static_cast<const char*>(m.channel(q).data), (std::streamsize)plane_bytes);
-        return static_cast<bool>(out);
+        running_hash = fnv1a_hash_bytes(src, nbytes, running_hash);
+        return true;
     };
 
-    for (int l = 0; l < kv_layers; ++l)
-    {
-        if (!write_mat(keys[l]) || !write_mat(values[l]))
+    const char magic[4] = {'Q', 'T', 'P', '2'};
+    const int32_t flayers = kv_layers;
+    const int32_t fplen = (int32_t)prefix_ids.size();
+    bool ok = write_hashed(magic, 4)
+        && write_hashed(&model_size, sizeof(model_size))
+        && write_hashed(&model_mtime, sizeof(model_mtime))
+        && write_hashed(&storage_flags, sizeof(storage_flags))
+        && write_hashed(&flayers, sizeof(flayers))
+        && write_hashed(&fplen, sizeof(fplen))
+        && write_hashed(prefix_ids.data(), prefix_ids.size() * sizeof(int));
+
+    auto write_mat = [&](const ncnn::Mat& m) -> bool {
+        if (m.empty() || m.dims != 3 || m.w != kHeadDim || m.cstep < (size_t)m.w * (size_t)m.h
+            || (m.cstep % (size_t)m.w) != 0 || m.cstep > (size_t)INT32_MAX)
+            return false;
+        const int32_t hdr[7] = {
+            m.dims, m.w, m.h, m.c, (int32_t)m.elemsize, m.elempack, (int32_t)m.cstep
+        };
+        if (!write_hashed(hdr, sizeof(hdr)))
+            return false;
+        const size_t chan_bytes = m.cstep * m.elemsize;
+        for (int q = 0; q < m.c; ++q)
         {
-            out.close();
-            std::error_code ec;
-            std::filesystem::remove(tmp_path, ec);
-            return;
+            if (!write_hashed(m.channel(q).data, chan_bytes))
+                return false;
         }
+        return true;
+    };
+
+    for (int l = 0; ok && l < kv_layers; ++l)
+        ok = write_mat(keys[l]) && write_mat(values[l]);
+
+    if (ok)
+    {
+        out.write(reinterpret_cast<const char*>(&running_hash), sizeof(running_hash));
+        ok = static_cast<bool>(out);
     }
     out.flush();
     out.close();
+    if (!ok)
+    {
+        std::error_code ec;
+        std::filesystem::remove(tmp_path, ec);
+        return;
+    }
     std::error_code ec;
     std::filesystem::rename(tmp_path, path, ec);
     if (ec)
@@ -325,7 +420,37 @@ bool QwenTextEncoder::encode(const ncnn::Mat& input_ids, int valid_input_tokens,
         const int* raw_ids = static_cast<const int*>(input_ids.data);
         std::vector<int> prefix_vec(raw_ids, raw_ids + prefix_len);
         const std::string& model_bin = models_.cached_text_bin();
-        const bool use_vk = models_.text_encoder->opt.use_vulkan_compute;
+        const uint32_t storage_flags = compute_te_storage_flags(models_.text_encoder->opt);
+
+        std::error_code stat_ec;
+        const auto raw_sz = std::filesystem::file_size(model_bin, stat_ec);
+        const uint64_t model_size = stat_ec ? 0ULL : static_cast<uint64_t>(raw_sz);
+        std::error_code mt_ec;
+        const auto raw_mt = std::filesystem::last_write_time(model_bin, mt_ec);
+        const int64_t model_mtime = mt_ec ? 0LL : static_cast<int64_t>(raw_mt.time_since_epoch().count());
+        std::error_code can_ec;
+        const auto canon_p = std::filesystem::weakly_canonical(model_bin, can_ec);
+        const std::string canon_model_bin = can_ec ? model_bin : canon_p.string();
+
+        auto cache_matches = [&](const TePrefixCacheEntry& e) {
+            return e.canon_model_bin == canon_model_bin
+                && e.model_size == model_size
+                && e.model_mtime == model_mtime
+                && e.storage_flags == storage_flags
+                && e.kv_layers == kv_layers
+                && e.prefix_ids == prefix_vec;
+        };
+        auto insert_ram_cache = [&](const std::vector<ncnn::Mat>& ks, const std::vector<ncnn::Mat>& vs) {
+            std::lock_guard<std::mutex> lock(g_te_prefix_cache_mu);
+            for (const auto& entry : g_te_prefix_cache)
+                if (cache_matches(entry))
+                    return;
+            if (g_te_prefix_cache.size() >= 4)
+                g_te_prefix_cache.erase(g_te_prefix_cache.begin());
+            g_te_prefix_cache.push_back(TePrefixCacheEntry{
+                canon_model_bin, model_size, model_mtime, storage_flags, kv_layers, prefix_vec, ks, vs
+            });
+        };
 
         std::vector<ncnn::Mat> cached_k;
         std::vector<ncnn::Mat> cached_v;
@@ -334,8 +459,7 @@ bool QwenTextEncoder::encode(const ncnn::Mat& input_ids, int valid_input_tokens,
             std::lock_guard<std::mutex> lock(g_te_prefix_cache_mu);
             for (const auto& entry : g_te_prefix_cache)
             {
-                if (entry.model_bin == model_bin && entry.use_vulkan == use_vk
-                    && entry.kv_layers == kv_layers && entry.prefix_ids == prefix_vec)
+                if (cache_matches(entry))
                 {
                     cached_k = entry.keys;
                     cached_v = entry.values;
@@ -345,21 +469,14 @@ bool QwenTextEncoder::encode(const ncnn::Mat& input_ids, int valid_input_tokens,
             }
         }
 
-        uint64_t disk_model_size = 0;
-        int64_t disk_model_mtime = 0;
         std::string disk_path;
         if (std::strcmp(cache_source, "prefill") == 0)
         {
-            disk_path = make_te_prefix_disk_path(model_bin, use_vk, kv_layers, prefix_vec, disk_model_size, disk_model_mtime);
-            if (load_te_prefix_disk_cache(disk_path, disk_model_size, disk_model_mtime, kv_layers, prefix_vec, cached_k, cached_v))
+            disk_path = make_te_prefix_disk_path(canon_model_bin, model_size, model_mtime, storage_flags, kv_layers, prefix_vec);
+            if (load_te_prefix_disk_cache(disk_path, model_size, model_mtime, storage_flags, kv_layers, prefix_vec, cached_k, cached_v))
             {
                 cache_source = "disk_hit";
-                std::lock_guard<std::mutex> lock(g_te_prefix_cache_mu);
-                if (g_te_prefix_cache.size() >= 4)
-                    g_te_prefix_cache.erase(g_te_prefix_cache.begin());
-                g_te_prefix_cache.push_back(TePrefixCacheEntry{
-                    model_bin, use_vk, kv_layers, prefix_vec, cached_k, cached_v
-                });
+                insert_ram_cache(cached_k, cached_v);
             }
         }
 
@@ -404,13 +521,8 @@ bool QwenTextEncoder::encode(const ncnn::Mat& input_ids, int valid_input_tokens,
                 }
             }
 
-            save_te_prefix_disk_cache(disk_path, disk_model_size, disk_model_mtime, kv_layers, prefix_vec, cached_k, cached_v);
-            std::lock_guard<std::mutex> lock(g_te_prefix_cache_mu);
-            if (g_te_prefix_cache.size() >= 4)
-                g_te_prefix_cache.erase(g_te_prefix_cache.begin());
-            g_te_prefix_cache.push_back(TePrefixCacheEntry{
-                model_bin, use_vk, kv_layers, prefix_vec, cached_k, cached_v
-            });
+            save_te_prefix_disk_cache(disk_path, model_size, model_mtime, storage_flags, kv_layers, prefix_vec, cached_k, cached_v);
+            insert_ram_cache(cached_k, cached_v);
         }
 
         // Decode user suffix [prefix_len .. prefix_len + user_len - 1] against cached prefix KV.
@@ -426,7 +538,11 @@ bool QwenTextEncoder::encode(const ncnn::Mat& input_ids, int valid_input_tokens,
         if (u_mask.empty())
             return false;
 
+        // Bind a distinct local KV allocator on u_ex so CPU SDPA never reuses/mutates
+        // the shared prefix cache buffers in-place (cached_k/v have allocator == nullptr).
+        ncnn::PoolAllocator decode_kv_allocator;
         ncnn::Extractor u_ex = models_.text_encoder->create_extractor();
+        u_ex.set_kvcache_allocator(&decode_kv_allocator);
         if (u_ex.input("in0", user_ids) != 0
             || u_ex.input("in1", u_cos) != 0
             || u_ex.input("in2", u_sin) != 0

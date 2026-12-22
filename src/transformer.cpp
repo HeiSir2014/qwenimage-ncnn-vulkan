@@ -556,6 +556,12 @@ bool QwenTransformer::run_time_condition(float timestep, ncnn::Mat& modulation, 
 bool QwenTransformer::prepare_prefix(const ncnn::Mat& hidden, const ncnn::Mat& modulation, const ncnn::Mat& cos, const ncnn::Mat& sin, const ncnn::Mat& mask)
 {
     prefix_ready_ = false;
+    reset_step_cache();
+#if NCNN_VULKAN
+    target_cos_vk_.release();
+    target_sin_vk_.release();
+    target_mask_vk_.release();
+#endif
     std::array<ncnn::Mat, 4> prefix_modulation;
     if (!models_.transformer_blocks || prefix_tokens_ <= 0 || !valid_hidden(hidden, prefix_tokens_)
         || !is_matrix(cos, kRopeDim, prefix_tokens_) || !is_matrix(sin, kRopeDim, prefix_tokens_)
@@ -618,6 +624,7 @@ bool QwenTransformer::prepare_controlnet(const ncnn::Mat& control_context, const
 {
     control_ready_ = false;
     prefix_ready_ = false;
+    reset_step_cache();
     control_before_target_.release();
 #if NCNN_VULKAN
     control_before_target_vk_.release();
@@ -884,106 +891,199 @@ bool QwenTransformer::run_blocks_cpu(ncnn::Mat hidden, const std::array<ncnn::Ma
     if (!valid_hidden(hidden, sequence) || !is_matrix(cos, kRopeDim, sequence) || !is_matrix(sin, kRopeDim, sequence)
         || !valid_mask)
         return false;
-        const bool teacache_active = !prefill && teacache_enabled_ && teacache_total_steps_ >= 4;
-        const bool can_skip_step = teacache_active
-            && teacache_has_prev_
-            && teacache_step_idx_ >= (teacache_total_steps_ >= 8 ? 2 : 1)
-            && teacache_step_idx_ < (teacache_total_steps_ >= 12 ? (teacache_total_steps_ - 2) : (teacache_total_steps_ - 1))
-            && teacache_consec_skipped_ < 2;
-        ncnn::Mat b0_saved;
-        for (int block = 0; block < kTransformerBlocks; block++)
+    const bool teacache_active = !prefill && teacache_enabled_ && teacache_total_steps_ >= 4;
+    const bool can_skip_step = teacache_active
+        && teacache_has_prev_
+        && teacache_step_idx_ >= (teacache_total_steps_ >= 8 ? 2 : 1)
+        && teacache_step_idx_ < (teacache_total_steps_ >= 12 ? (teacache_total_steps_ - 2) : (teacache_total_steps_ - 1))
+        && teacache_consec_skipped_ < 2;
+    ncnn::Mat b0_saved;
+    for (int block = 0; block < kTransformerBlocks; block++)
+    {
+        const BlockBlobs& b = block_blobs_[block];
+        ncnn::Extractor ex = models_.transformer_blocks->create_extractor();
+        ex.set_kvcache_allocator(prefill ? prefix_kvcache_allocator_.get() : decode_kvcache_allocator_.get());
+        ex.set_kvcache_max_seqlen_hint(prefill ? prefix_tokens_ : prefix_tokens_ + image_tokens_);
+        if (ex.input(b.residual, hidden) != 0 || ex.input(b.normalized, hidden) != 0)
+            return false;
+        for (int i = 0; i < 4; i++)
+            if ((!is_matrix(modulation[i], kHiddenDim, sequence) && !is_matrix(modulation[i], kHiddenDim, 1))
+                || ex.input(b.modulation[i], modulation[i]) != 0)
+                return false;
+        if (ex.input(b.cos_q, cos) != 0 || ex.input(b.cos_k, cos) != 0 || ex.input(b.sin_q, sin) != 0 || ex.input(b.sin_k, sin) != 0 || ex.input(b.mask, mask) != 0)
+            return false;
+        ncnn::Mat empty;
+        const ncnn::Mat& key_cache = prefill ? empty : prefix_cache_[block].key;
+        const ncnn::Mat& value_cache = prefill ? empty : prefix_cache_[block].value;
+        if (ex.input(b.cache_k_in, key_cache) != 0 || ex.input(b.cache_v_in, value_cache) != 0)
+            return false;
+        ncnn::Mat next;
+        if (ex.extract(b.output, next, 1) != 0 || !valid_hidden(next, sequence))
+            return false;
+        if (prefill)
         {
-            const BlockBlobs& b = block_blobs_[block];
-            ncnn::Extractor ex = models_.transformer_blocks->create_extractor();
-            ex.set_kvcache_allocator(prefill ? prefix_kvcache_allocator_.get() : decode_kvcache_allocator_.get());
-            ex.set_kvcache_max_seqlen_hint(prefill ? prefix_tokens_ : prefix_tokens_ + image_tokens_);
-            if (ex.input(b.residual, hidden) != 0 || ex.input(b.normalized, hidden) != 0)
+            if (ex.extract(b.cache_k_out, prefix_cache_[block].key, 1) != 0 || ex.extract(b.cache_v_out, prefix_cache_[block].value, 1) != 0
+                || prefix_cache_[block].key.empty() || prefix_cache_[block].value.empty()
+                || prefix_cache_[block].key.h != prefix_tokens_ || prefix_cache_[block].value.h != prefix_tokens_)
                 return false;
-            for (int i = 0; i < 4; i++)
-                if ((!is_matrix(modulation[i], kHiddenDim, sequence) && !is_matrix(modulation[i], kHiddenDim, 1))
-                    || ex.input(b.modulation[i], modulation[i]) != 0)
-                    return false;
-            if (ex.input(b.cos_q, cos) != 0 || ex.input(b.cos_k, cos) != 0 || ex.input(b.sin_q, sin) != 0 || ex.input(b.sin_k, sin) != 0 || ex.input(b.mask, mask) != 0)
-                return false;
-            ncnn::Mat empty;
-            const ncnn::Mat& key_cache = prefill ? empty : prefix_cache_[block].key;
-            const ncnn::Mat& value_cache = prefill ? empty : prefix_cache_[block].value;
-            if (ex.input(b.cache_k_in, key_cache) != 0 || ex.input(b.cache_v_in, value_cache) != 0)
-                return false;
-            ncnn::Mat next;
-            if (ex.extract(b.output, next, 1) != 0 || !valid_hidden(next, sequence))
-                return false;
-            if (prefill)
-            {
-                if (ex.extract(b.cache_k_out, prefix_cache_[block].key, 1) != 0 || ex.extract(b.cache_v_out, prefix_cache_[block].value, 1) != 0
-                    || prefix_cache_[block].key.empty() || prefix_cache_[block].value.empty()
-                    || prefix_cache_[block].key.h != prefix_tokens_ || prefix_cache_[block].value.h != prefix_tokens_)
-                    return false;
-            }
-            hidden = next;
+        }
+        hidden = next;
 
-            if (block == 0 && teacache_active && hidden.elembits() == 32 && hidden.elempack == 1)
+        if (block == 0 && teacache_active && (hidden.elembits() == 32 || hidden.elembits() == 16))
+        {
+            const bool prev_match = teacache_has_prev_
+                && teacache_prev_b0_cpu_.w == hidden.w
+                && teacache_prev_b0_cpu_.h == hidden.h
+                && teacache_prev_b0_cpu_.elempack == hidden.elempack
+                && teacache_prev_b0_cpu_.elemsize == hidden.elemsize
+                && teacache_prev_res_cpu_.w == hidden.w
+                && teacache_prev_res_cpu_.h == hidden.h
+                && teacache_prev_res_cpu_.elempack == hidden.elempack
+                && teacache_prev_res_cpu_.elemsize == hidden.elemsize;
+            if (teacache_has_prev_ && !prev_match)
             {
-                if (teacache_has_prev_ && teacache_prev_b0_cpu_.w == hidden.w && teacache_prev_b0_cpu_.h == hidden.h)
+                teacache_has_prev_ = false;
+                teacache_has_prev2_ = false;
+                teacache_prev_b0_cpu_.release();
+                teacache_prev_res_cpu_.release();
+                teacache_prev2_res_cpu_.release();
+            }
+            if (prev_match)
+            {
+                const size_t total = (size_t)hidden.w * (size_t)hidden.h * (size_t)hidden.elempack;
+                const bool is_bf16 = (hidden.elembits() == 16);
+                double s_diff = 0.0;
+                double s_ref = 0.0;
+                if (is_bf16)
                 {
-                    const size_t total = (size_t)hidden.w * (size_t)hidden.h;
+                    const unsigned short* cur_p = static_cast<const unsigned short*>(hidden.data);
+                    const unsigned short* prev_p = static_cast<const unsigned short*>(teacache_prev_b0_cpu_.data);
+                    for (size_t i = 0; i < total; ++i)
+                    {
+                        const float cv = ncnn::bfloat16_to_float32(cur_p[i]);
+                        const float pv = ncnn::bfloat16_to_float32(prev_p[i]);
+                        s_diff += std::fabs(cv - pv);
+                        s_ref += std::fabs(pv);
+                    }
+                }
+                else
+                {
                     const float* cur_p = hidden;
                     const float* prev_p = teacache_prev_b0_cpu_;
-                    double s_diff = 0.0;
-                    double s_ref = 0.0;
                     for (size_t i = 0; i < total; ++i)
                     {
                         s_diff += std::fabs(cur_p[i] - prev_p[i]);
                         s_ref += std::fabs(prev_p[i]);
                     }
-                    const float rel_l1 = (float)(s_diff / std::max(s_ref, 1e-6));
-                    teacache_accum_l1_ += rel_l1;
-                    if (can_skip_step && teacache_accum_l1_ < teacache_thresh_)
+                }
+                const float rel_l1 = (float)(s_diff / std::max(s_ref, 1e-6));
+                teacache_accum_l1_ = rel_l1;
+                if (can_skip_step && teacache_accum_l1_ < teacache_thresh_)
+                {
+                    output.create(hidden.w, hidden.h, hidden.elemsize, hidden.elempack);
+                    if (output.empty())
+                        return false;
+                    const bool prev2_match = teacache_taylor_ && teacache_has_prev2_
+                        && teacache_prev2_res_cpu_.w == hidden.w
+                        && teacache_prev2_res_cpu_.h == hidden.h
+                        && teacache_prev2_res_cpu_.elempack == hidden.elempack
+                        && teacache_prev2_res_cpu_.elemsize == hidden.elemsize;
+                    const float dt_prev = static_cast<float>(std::max(1, teacache_prev_step_idx_ - teacache_prev2_step_idx_));
+                    const float dt_cur = static_cast<float>(std::max(1, teacache_step_idx_ - teacache_prev_step_idx_));
+                    const float coef = prev2_match ? std::min(0.7f, 0.35f * (dt_cur / dt_prev)) : 0.0f;
+                    if (is_bf16)
                     {
-                        output.create(hidden.w, hidden.h);
-                        if (output.empty())
-                            return false;
-                        const float coef = (teacache_taylor_ && teacache_has_prev2_) ? 0.35f : 0.0f;
+                        const unsigned short* cur_p = static_cast<const unsigned short*>(hidden.data);
+                        const unsigned short* r1 = static_cast<const unsigned short*>(teacache_prev_res_cpu_.data);
+                        const unsigned short* r2 = prev2_match ? static_cast<const unsigned short*>(teacache_prev2_res_cpu_.data) : r1;
+                        unsigned short* dst = static_cast<unsigned short*>(output.data);
+                        for (size_t i = 0; i < total; ++i)
+                        {
+                            const float cv = ncnn::bfloat16_to_float32(cur_p[i]);
+                            const float v1 = ncnn::bfloat16_to_float32(r1[i]);
+                            const float v2 = ncnn::bfloat16_to_float32(r2[i]);
+                            dst[i] = ncnn::float32_to_bfloat16(cv + v1 + coef * (v1 - v2));
+                        }
+                    }
+                    else
+                    {
+                        const float* cur_p = hidden;
                         const float* r1 = teacache_prev_res_cpu_;
-                        const float* r2 = teacache_has_prev2_ ? (const float*)teacache_prev2_res_cpu_ : r1;
+                        const float* r2 = prev2_match ? (const float*)teacache_prev2_res_cpu_ : r1;
                         float* dst = output;
                         for (size_t i = 0; i < total; ++i)
                             dst[i] = cur_p[i] + r1[i] + coef * (r1[i] - r2[i]);
-                        teacache_skipped_++;
-                        teacache_consec_skipped_++;
-                        teacache_step_idx_++;
-                        return true;
                     }
+                    teacache_skipped_++;
+                    teacache_consec_skipped_++;
+                    teacache_step_idx_++;
+                    return true;
                 }
-                b0_saved = hidden.clone();
             }
+            b0_saved = hidden.clone();
         }
-        output = hidden;
-        if (teacache_active && !b0_saved.empty() && output.elembits() == 32 && output.elempack == 1)
+    }
+    output = hidden;
+    if (teacache_active && !b0_saved.empty()
+        && output.w == b0_saved.w && output.h == b0_saved.h
+        && output.elempack == b0_saved.elempack && output.elemsize == b0_saved.elemsize
+        && (output.elembits() == 32 || output.elembits() == 16))
+    {
+        const size_t total = (size_t)output.w * (size_t)output.h * (size_t)output.elempack;
+        const bool is_bf16 = (output.elembits() == 16);
+        ncnn::Mat new_res;
+        new_res.create(output.w, output.h, output.elemsize, output.elempack);
+        if (!new_res.empty())
         {
-            const size_t total = (size_t)output.w * (size_t)output.h;
-            ncnn::Mat new_res(output.w, output.h);
-            if (!new_res.empty())
+            if (is_bf16)
+            {
+                const unsigned short* op = static_cast<const unsigned short*>(output.data);
+                const unsigned short* bp = static_cast<const unsigned short*>(b0_saved.data);
+                unsigned short* rp = static_cast<unsigned short*>(new_res.data);
+                for (size_t i = 0; i < total; ++i)
+                    rp[i] = ncnn::float32_to_bfloat16(ncnn::bfloat16_to_float32(op[i]) - ncnn::bfloat16_to_float32(bp[i]));
+            }
+            else
             {
                 const float* op = output;
                 const float* bp = b0_saved;
                 float* rp = new_res;
                 for (size_t i = 0; i < total; ++i)
                     rp[i] = op[i] - bp[i];
-                if (teacache_has_prev_)
-                {
-                    teacache_prev2_res_cpu_ = teacache_prev_res_cpu_;
-                    teacache_has_prev2_ = true;
-                }
-                teacache_prev_res_cpu_ = new_res;
-                teacache_prev_b0_cpu_ = b0_saved;
-                teacache_has_prev_ = true;
             }
-            teacache_accum_l1_ = 0.0f;
-            teacache_consec_skipped_ = 0;
-            teacache_step_idx_++;
+            if (teacache_has_prev_ && teacache_prev_res_cpu_.w == output.w && teacache_prev_res_cpu_.h == output.h
+                && teacache_prev_res_cpu_.elempack == output.elempack && teacache_prev_res_cpu_.elemsize == output.elemsize)
+            {
+                teacache_prev2_res_cpu_ = teacache_prev_res_cpu_;
+                teacache_prev2_step_idx_ = teacache_prev_step_idx_;
+                teacache_has_prev2_ = true;
+            }
+            else
+            {
+                teacache_prev2_res_cpu_.release();
+                teacache_prev2_step_idx_ = -1;
+                teacache_has_prev2_ = false;
+            }
+            teacache_prev_res_cpu_ = new_res;
+            teacache_prev_b0_cpu_ = b0_saved;
+            teacache_prev_step_idx_ = teacache_step_idx_;
+            teacache_has_prev_ = true;
         }
-        return true;
+        else
+        {
+            teacache_has_prev_ = false;
+            teacache_has_prev2_ = false;
+            teacache_prev_step_idx_ = -1;
+            teacache_prev2_step_idx_ = -1;
+            teacache_prev_b0_cpu_.release();
+            teacache_prev_res_cpu_.release();
+            teacache_prev2_res_cpu_.release();
+        }
+        teacache_accum_l1_ = 0.0f;
+        teacache_consec_skipped_ = 0;
+        teacache_step_idx_++;
+    }
+    return true;
 }
 
 bool QwenTransformer::run_control_net_block_cpu(int block, const ncnn::Mat& hidden,
@@ -1792,14 +1892,16 @@ layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(binding = 0) readonly buffer a_blob { sfp a_data[]; };
 layout(binding = 1) readonly buffer b_blob { sfp b_data[]; };
-layout(binding = 2) writeonly buffer out_blob { sfp out_data[]; };
+layout(binding = 2) buffer out_blob { sfp out_data[]; };
 
-layout(push_constant) uniform parameter { int N; } p;
+layout(push_constant) uniform parameter { int W; int H; } p;
 
 void main()
 {
-    const int i = int(gl_GlobalInvocationID.x);
-    if (i >= p.N) return;
+    const int col = int(gl_GlobalInvocationID.x);
+    const int row = int(gl_GlobalInvocationID.y);
+    if (col >= p.W || row >= p.H) return;
+    const int i = row * p.W + col;
     buffer_st1(out_data, i, afp(float(buffer_ld1(a_data, i)) - float(buffer_ld1(b_data, i))));
 }
 )glsl";
@@ -1812,12 +1914,14 @@ layout(binding = 0) readonly buffer a_blob { sfpvec4 a_data[]; };
 layout(binding = 1) readonly buffer b_blob { sfpvec4 b_data[]; };
 layout(binding = 2) writeonly buffer out_blob { sfpvec4 out_data[]; };
 
-layout(push_constant) uniform parameter { int N; } p;
+layout(push_constant) uniform parameter { int W; int H; } p;
 
 void main()
 {
-    const int i = int(gl_GlobalInvocationID.x);
-    if (i >= p.N) return;
+    const int col = int(gl_GlobalInvocationID.x);
+    const int row = int(gl_GlobalInvocationID.y);
+    if (col >= p.W || row >= p.H) return;
+    const int i = row * p.W + col;
     buffer_st4(out_data, i, afpvec4(vec4(buffer_ld4(a_data, i)) - vec4(buffer_ld4(b_data, i))));
 }
 )glsl";
@@ -1829,18 +1933,21 @@ layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 layout(binding = 0) readonly buffer b0_blob { sfp b0_data[]; };
 layout(binding = 1) readonly buffer r1_blob { sfp r1_data[]; };
 layout(binding = 2) readonly buffer r2_blob { sfp r2_data[]; };
-layout(binding = 3) writeonly buffer out_blob { sfp out_data[]; };
+layout(binding = 3) buffer out_blob { sfp out_data[]; };
 
 layout(push_constant) uniform parameter
 {
-    int N;
+    int W;
+    int H;
     float coef;
 } p;
 
 void main()
 {
-    const int i = int(gl_GlobalInvocationID.x);
-    if (i >= p.N) return;
+    const int col = int(gl_GlobalInvocationID.x);
+    const int row = int(gl_GlobalInvocationID.y);
+    if (col >= p.W || row >= p.H) return;
+    const int i = row * p.W + col;
     const float b0 = float(buffer_ld1(b0_data, i));
     const float r1 = float(buffer_ld1(r1_data, i));
     const float r2 = float(buffer_ld1(r2_data, i));
@@ -1859,14 +1966,17 @@ layout(binding = 3) writeonly buffer out_blob { sfpvec4 out_data[]; };
 
 layout(push_constant) uniform parameter
 {
-    int N;
+    int W;
+    int H;
     float coef;
 } p;
 
 void main()
 {
-    const int i = int(gl_GlobalInvocationID.x);
-    if (i >= p.N) return;
+    const int col = int(gl_GlobalInvocationID.x);
+    const int row = int(gl_GlobalInvocationID.y);
+    if (col >= p.W || row >= p.H) return;
+    const int i = row * p.W + col;
     const vec4 b0 = vec4(buffer_ld4(b0_data, i));
     const vec4 r1 = vec4(buffer_ld4(r1_data, i));
     const vec4 r2 = vec4(buffer_ld4(r2_data, i));
@@ -1878,7 +1988,9 @@ const std::vector<uint32_t>* get_teacache_spirv(int tag, const char* glsl, const
 {
     static std::mutex mu;
     static std::unordered_map<uint64_t, std::vector<uint32_t>> cache;
-    const uint64_t key = (uint64_t(tag) << 8)
+    const int dev_idx = opt.vulkan_device_index >= 0 ? opt.vulkan_device_index : ncnn::get_default_gpu_index();
+    const uint64_t key = (uint64_t(dev_idx & 0xFFFF) << 24)
+        | (uint64_t(tag & 0xFFFF) << 8)
         | (opt.use_fp16_storage ? 1ULL : 0ULL)
         | (opt.use_fp16_packed ? 2ULL : 0ULL)
         | (opt.use_fp16_arithmetic ? 4ULL : 0ULL)
@@ -2133,6 +2245,7 @@ bool QwenTransformer::teacache_rel_l1_vulkan(const ncnn::VkMat& cur, const ncnn:
     cmd.record_pipeline(pipe, bindings, constants, dispatcher);
 
     ncnn::Option dl_opt = opt;
+    dl_opt.blob_vkallocator = alloc;
     dl_opt.use_fp16_storage = false;
     dl_opt.use_fp16_packed = false;
     dl_opt.use_bf16_storage = false;
@@ -2168,11 +2281,12 @@ bool QwenTransformer::teacache_sub_vulkan(const ncnn::VkMat& a, const ncnn::VkMa
     if (out.empty())
         return false;
     std::vector<ncnn::VkMat> bindings = {a, b, out};
-    std::vector<ncnn::vk_constant_type> constants(1);
-    constants[0].i = a.w * a.h;
+    std::vector<ncnn::vk_constant_type> constants(2);
+    constants[0].i = a.w;
+    constants[1].i = a.h;
     ncnn::VkMat dispatcher;
-    dispatcher.w = a.w * a.h;
-    dispatcher.h = 1;
+    dispatcher.w = a.w;
+    dispatcher.h = a.h;
     dispatcher.c = 1;
     cmd.record_pipeline(pipe, bindings, constants, dispatcher);
     return true;
@@ -2182,6 +2296,7 @@ bool QwenTransformer::teacache_synth_vulkan(const ncnn::VkMat& b0, const ncnn::V
 {
     if (!alloc || b0.empty() || prev_res.empty() || prev2_res.empty()
         || b0.w != prev_res.w || b0.h != prev_res.h || b0.elempack != prev_res.elempack || b0.elemsize != prev_res.elemsize
+        || b0.w != prev2_res.w || b0.h != prev2_res.h || b0.elempack != prev2_res.elempack || b0.elemsize != prev2_res.elemsize
         || (b0.elempack != 1 && b0.elempack != 4))
         return false;
     const ncnn::Pipeline* pipe = (b0.elempack == 4) ? tc_synth_p4_pipeline_.get() : tc_synth_p1_pipeline_.get();
@@ -2191,12 +2306,13 @@ bool QwenTransformer::teacache_synth_vulkan(const ncnn::VkMat& b0, const ncnn::V
     if (out.empty())
         return false;
     std::vector<ncnn::VkMat> bindings = {b0, prev_res, prev2_res, out};
-    std::vector<ncnn::vk_constant_type> constants(2);
-    constants[0].i = b0.w * b0.h;
-    constants[1].f = taylor_coef;
+    std::vector<ncnn::vk_constant_type> constants(3);
+    constants[0].i = b0.w;
+    constants[1].i = b0.h;
+    constants[2].f = taylor_coef;
     ncnn::VkMat dispatcher;
-    dispatcher.w = b0.w * b0.h;
-    dispatcher.h = 1;
+    dispatcher.w = b0.w;
+    dispatcher.h = b0.h;
     dispatcher.c = 1;
     cmd.record_pipeline(pipe, bindings, constants, dispatcher);
     return true;
@@ -2546,10 +2662,29 @@ bool QwenTransformer::run_blocks_vulkan(ncnn::VkMat hidden, const std::array<ncn
             const bool tc_debug = (std::getenv("QWEN_TEACACHE_DEBUG") != nullptr);
             if (teacache_has_prev_)
             {
+                const bool prev_shape_ok = !teacache_prev_b0_vk_.empty()
+                    && !teacache_prev_res_vk_.empty()
+                    && teacache_prev_b0_vk_.w == hidden.w && teacache_prev_b0_vk_.h == hidden.h
+                    && teacache_prev_b0_vk_.elempack == hidden.elempack && teacache_prev_b0_vk_.elemsize == hidden.elemsize
+                    && teacache_prev_res_vk_.w == hidden.w && teacache_prev_res_vk_.h == hidden.h
+                    && teacache_prev_res_vk_.elempack == hidden.elempack && teacache_prev_res_vk_.elemsize == hidden.elemsize;
+                if (!prev_shape_ok)
+                {
+                    teacache_has_prev_ = false;
+                    teacache_has_prev2_ = false;
+                    teacache_prev_step_idx_ = -1;
+                    teacache_prev2_step_idx_ = -1;
+                    teacache_prev_b0_vk_.release();
+                    teacache_prev_res_vk_.release();
+                    teacache_prev2_res_vk_.release();
+                }
+            }
+            if (teacache_has_prev_)
+            {
                 float rel_l1 = 1.0f;
                 if (teacache_rel_l1_vulkan(hidden, teacache_prev_b0_vk_, rel_l1, net.vulkan_device(), net.opt))
                 {
-                    teacache_accum_l1_ += rel_l1;
+                    teacache_accum_l1_ = rel_l1;
                     const bool do_skip = can_skip_step && (teacache_accum_l1_ < teacache_thresh_);
                     if (tc_debug)
                     {
@@ -2560,8 +2695,15 @@ bool QwenTransformer::run_blocks_vulkan(ncnn::VkMat hidden, const std::array<ncn
                     if (do_skip)
                     {
                         ncnn::VkCompute synth_cmd(net.vulkan_device());
-                        const float coef = (teacache_taylor_ && teacache_has_prev2_) ? 0.35f : 0.0f;
-                        const ncnn::VkMat& r2 = teacache_has_prev2_ ? teacache_prev2_res_vk_ : teacache_prev_res_vk_;
+                        const bool prev2_ok = teacache_taylor_ && teacache_has_prev2_
+                            && !teacache_prev2_res_vk_.empty()
+                            && teacache_prev2_res_vk_.w == hidden.w && teacache_prev2_res_vk_.h == hidden.h
+                            && teacache_prev2_res_vk_.elempack == hidden.elempack
+                            && teacache_prev2_res_vk_.elemsize == hidden.elemsize;
+                        const float dt_prev = static_cast<float>(std::max(1, teacache_prev_step_idx_ - teacache_prev2_step_idx_));
+                        const float dt_cur = static_cast<float>(std::max(1, teacache_step_idx_ - teacache_prev_step_idx_));
+                        const float coef = prev2_ok ? std::min(0.7f, 0.35f * (dt_cur / dt_prev)) : 0.0f;
+                        const ncnn::VkMat& r2 = prev2_ok ? teacache_prev2_res_vk_ : teacache_prev_res_vk_;
                         if (teacache_synth_vulkan(hidden, teacache_prev_res_vk_, r2, coef, output, synth_cmd, net.opt.blob_vkallocator)
                             && synth_cmd.submit_and_wait() == 0)
                         {
@@ -2583,16 +2725,29 @@ bool QwenTransformer::run_blocks_vulkan(ncnn::VkMat hidden, const std::array<ncn
     output = hidden;
     if (teacache_active && !b0_out_vk.empty())
     {
+        // Use a dedicated VkBlobAllocator for TeaCache tensors so reset_step_cache() can clear()
+        // and immediately return 170-805 MB of VRAM slabs to Vulkan before VAE decode.
+        if (!teacache_vkallocator_)
+            teacache_vkallocator_.reset(new ncnn::VkBlobAllocator(net.vulkan_device()));
         // Release obsolete cache tensors BEFORE allocating replacements so VkBlobAllocator
         // recycles the exact same VRAM slabs without growing peak footprint on 12GB GPUs.
         teacache_prev_b0_vk_.release();
-        if (teacache_has_prev_)
+        if (teacache_has_prev_ && teacache_prev_res_vk_.w == output.w && teacache_prev_res_vk_.h == output.h
+            && teacache_prev_res_vk_.elempack == output.elempack && teacache_prev_res_vk_.elemsize == output.elemsize)
         {
             teacache_prev2_res_vk_ = teacache_prev_res_vk_;
+            teacache_prev2_step_idx_ = teacache_prev_step_idx_;
             teacache_has_prev2_ = true;
             teacache_prev_res_vk_.release();
         }
-        ncnn::VkAllocator* tc_alloc = prefix_kvcache_vkallocator_ ? prefix_kvcache_vkallocator_.get() : net.opt.blob_vkallocator;
+        else
+        {
+            teacache_prev2_res_vk_.release();
+            teacache_prev_res_vk_.release();
+            teacache_prev2_step_idx_ = -1;
+            teacache_has_prev2_ = false;
+        }
+        ncnn::VkAllocator* tc_alloc = teacache_vkallocator_.get();
         ncnn::Option tc_clone_opt = net.opt;
         tc_clone_opt.blob_vkallocator = tc_alloc;
         ncnn::VkMat new_res_vk;
@@ -2605,12 +2760,15 @@ bool QwenTransformer::run_blocks_vulkan(ncnn::VkMat hidden, const std::array<ncn
         {
             teacache_prev_res_vk_ = new_res_vk;
             teacache_prev_b0_vk_ = new_b0_vk;
+            teacache_prev_step_idx_ = teacache_step_idx_;
             teacache_has_prev_ = true;
         }
         else
         {
             teacache_has_prev_ = false;
             teacache_has_prev2_ = false;
+            teacache_prev_step_idx_ = -1;
+            teacache_prev2_step_idx_ = -1;
             teacache_prev2_res_vk_.release();
         }
         teacache_accum_l1_ = 0.0f;
@@ -2628,6 +2786,11 @@ void QwenTransformer::configure_step_cache(int total_steps)
     teacache_thresh_ = 0.0f;
     teacache_taylor_ = true;
 
+    // Never skip steps when ControlNet or per-step PDD LoRA is active.
+    if (models_.transformer_controlnet != nullptr
+        || (models_.transformer_lora && models_.transformer_lora->has_pdd_output()))
+        return;
+
     if (const char* tenv = std::getenv("QWEN_TEACACHE_TAYLOR"))
     {
         if (tenv[0] == '0')
@@ -2636,7 +2799,7 @@ void QwenTransformer::configure_step_cache(int total_steps)
     if (const char* env = std::getenv("QWEN_TEACACHE_THRESH"))
     {
         const float v = std::strtof(env, nullptr);
-        if (v > 0.0f && total_steps >= 4)
+        if (std::isfinite(v) && v > 0.0f && total_steps >= 4)
         {
             teacache_enabled_ = true;
             teacache_thresh_ = v;
@@ -2657,6 +2820,8 @@ void QwenTransformer::configure_step_cache(int total_steps)
 void QwenTransformer::reset_step_cache()
 {
     teacache_step_idx_ = 0;
+    teacache_prev_step_idx_ = -1;
+    teacache_prev2_step_idx_ = -1;
     teacache_skipped_ = 0;
     teacache_consec_skipped_ = 0;
     teacache_accum_l1_ = 0.0f;
@@ -2669,6 +2834,8 @@ void QwenTransformer::reset_step_cache()
     teacache_prev_b0_vk_.release();
     teacache_prev_res_vk_.release();
     teacache_prev2_res_vk_.release();
+    if (teacache_vkallocator_)
+        teacache_vkallocator_->clear();
 #endif
 }
 

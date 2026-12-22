@@ -225,13 +225,24 @@ bool load_transformer_blocks_net(ncnn::Net& net, const ModelFiles& files, const 
     net.opt = make_ncnn_option(config, ModelStage::Transformer);
     net.opt.lightmode = true;
 
+    const ncnn::VulkanDevice* target_vkdev = nullptr;
+#if NCNN_VULKAN
+    if (net.opt.use_vulkan_compute && ncnn::get_gpu_count() > 0)
+    {
+        int dev = config.vulkan_device_index;
+        if (dev < 0 || dev >= ncnn::get_gpu_count())
+            dev = ncnn::get_default_gpu_index();
+        target_vkdev = ncnn::get_gpu_device(dev);
+    }
+#endif
+
     std::string param;
     if (!make_sdpa_kvcache_param(files.param, 'b', 32, param))
     {
         fprintf(stderr, "failed to prepare transformer KV-cache param %s\n", files.param.c_str());
         return false;
     }
-    if (!rewrite_qwen_dit_fused_param(param, true, qwen_sage_attention_enabled()))
+    if (!rewrite_qwen_dit_fused_param(param, true, qwen_sage_attention_enabled(), target_vkdev, net.opt.use_cooperative_matrix))
     {
         fprintf(stderr, "failed to rewrite fused transformer param %s\n", files.param.c_str());
         return false;
@@ -460,11 +471,13 @@ bool load_text_encoder_net(
     const RuntimeConfig& config,
     bool edit_mode,
     int& kvcache_layers_out,
-    bool& pruned_edit_out)
+    bool& pruned_edit_out,
+    uint64_t* effective_reserve_out = nullptr)
 {
     kvcache_layers_out = 0;
     pruned_edit_out = false;
     net.opt = make_ncnn_option(config, ModelStage::TextEncoder);
+    const ncnn::VulkanDevice* target_vkdev = nullptr;
 #if NCNN_VULKAN
     if (config.use_vulkan_compute)
     {
@@ -476,6 +489,7 @@ bool load_text_encoder_net(
         const ncnn::VulkanDevice* vkdev = ncnn::get_gpu_device(device);
         if (!vkdev)
             return false;
+        target_vkdev = vkdev;
         std::error_code error;
         const uint64_t weights = std::filesystem::file_size(files.bin, error);
         if (error)
@@ -487,6 +501,8 @@ bool load_text_encoder_net(
             : (8192ULL * mib);
         const uint64_t resident_vram_reserve =
             (config.keep_resident && has_separate_host_heap(vkdev)) ? dynamic_reserve : reserve;
+        if (effective_reserve_out)
+            *effective_reserve_out = resident_vram_reserve;
         const uint64_t budget = get_gpu_memory_budget(config, vkdev);
         if (config.low_vram < 0 && (weights > budget || resident_vram_reserve > budget - weights))
             net.opt.use_weights_in_host_memory = true;
@@ -497,6 +513,8 @@ bool load_text_encoder_net(
             return false;
         }
     }
+#else
+    (void)effective_reserve_out;
 #endif
     register_quant_gemm_layer(net);
     register_qwen_ops(net);
@@ -519,13 +537,14 @@ bool load_text_encoder_net(
     bool enable_layout_fuse = edit_mode;
     if (const char* force_layout = std::getenv("QWEN_TE_LAYOUT_FUSE"))
     {
-        if (force_layout[0] != '\0' && std::strcmp(force_layout, "0") != 0)
-            enable_layout_fuse = true;
+        if (force_layout[0] != '\0')
+            enable_layout_fuse = (std::strcmp(force_layout, "0") != 0);
     }
     const bool enable_kvcache = !edit_mode;
     const bool prune_edit_inputs = !edit_mode;
     if (!rewrite_qwen_te_fused_param(param, enable_kvcache, prune_edit_inputs, enable_layout_fuse,
-                                     &kvcache_layers_out, &pruned_edit_out))
+                                     &kvcache_layers_out, &pruned_edit_out,
+                                     target_vkdev, net.opt.use_cooperative_matrix))
     {
         fprintf(stderr, "failed to rewrite text encoder param %s\n", files.param.c_str());
         return false;
@@ -550,7 +569,8 @@ bool QwenModelSet::load_text_encoder(const ModelPaths& paths, const RuntimeConfi
         ? paths.text_encoder_edit : paths.text_encoder;
     if (config.keep_resident && text_encoder && cached_text_bin_ == text_files.bin
         && cached_text_edit_mode_ == edit_mode
-        && (!edit_mode || !text_encoder->opt.use_weights_in_host_memory))
+        && (!edit_mode || !text_encoder->opt.use_weights_in_host_memory
+            || config.low_vram > 0 || cached_text_host_fallback_))
         return true;
 
     const auto t0 = std::chrono::steady_clock::now();
@@ -563,30 +583,51 @@ bool QwenModelSet::load_text_encoder(const ModelPaths& paths, const RuntimeConfi
         load_cfg.keep_resident = false;
     if (load_cfg.resident_dit_vae_reserve_bytes == 0)
         load_cfg.resident_dit_vae_reserve_bytes = compute_dynamic_dit_vae_reserve(paths);
+
+    bool te_wants_host = (load_cfg.low_vram > 0);
+    bool can_host_fallback = false;
 #if NCNN_VULKAN
     std::error_code fsec;
     const uint64_t te_bytes = static_cast<uint64_t>(std::filesystem::file_size(text_files.bin, fsec));
     const bool file_exists = !fsec && te_bytes > 0;
-    if (load_cfg.use_vulkan_compute && !load_cfg.use_weights_in_host_memory && ncnn::get_gpu_count() > 0)
+    if (load_cfg.use_vulkan_compute && ncnn::get_gpu_count() > 0)
     {
         int dev = load_cfg.vulkan_device_index;
         if (dev < 0 || dev >= ncnn::get_gpu_count())
             dev = ncnn::get_default_gpu_index();
         const ncnn::VulkanDevice* vkdev = ncnn::get_gpu_device(dev);
-        uint64_t live_free = 0;
-        const uint64_t need_bytes = (file_exists ? te_bytes : 0ULL) + (1024ULL * 1024 * 1024);
-        if (vkdev && get_gpu_live_free_memory(vkdev, live_free) && live_free < need_bytes)
+        if (vkdev)
         {
-            if (transformer_blocks || vision_encoder || vae_decoder || vae_encoder)
+            const uint64_t mib = 1024ULL * 1024ULL;
+            const uint64_t reserve = 384ULL * mib;
+            const uint64_t resident_vram_reserve =
+                (load_cfg.keep_resident && has_separate_host_heap(vkdev))
+                ? load_cfg.resident_dit_vae_reserve_bytes
+                : reserve;
+            const uint64_t budget = get_gpu_memory_budget(load_cfg, vkdev);
+            if (load_cfg.low_vram < 0 && file_exists
+                && (te_bytes > budget || resident_vram_reserve > budget - te_bytes))
+                te_wants_host = true;
+            can_host_fallback = !te_wants_host && file_exists && has_separate_host_heap(vkdev);
+
+            if (!te_wants_host)
             {
-                log_message(LogLevel::Info, "model",
-                            "evicting resident modules before text_encoder load (live_free=%lluMB < need=%lluMB)",
-                            static_cast<unsigned long long>(live_free / (1024ULL * 1024)),
-                            static_cast<unsigned long long>(need_bytes / (1024ULL * 1024)));
-                unload_transformer();
-                unload_vision_encoder();
-                unload_vae_decoder();
-                unload_vae_encoder();
+                uint64_t live_free = 0;
+                const uint64_t need_bytes = (file_exists ? te_bytes : 0ULL) + (1024ULL * 1024 * 1024);
+                if (get_gpu_live_free_memory(vkdev, live_free) && live_free < need_bytes)
+                {
+                    if (transformer_blocks || vision_encoder || vae_decoder || vae_encoder)
+                    {
+                        log_message(LogLevel::Info, "model",
+                                    "evicting resident modules before text_encoder load (live_free=%lluMB < need=%lluMB)",
+                                    static_cast<unsigned long long>(live_free / (1024ULL * 1024)),
+                                    static_cast<unsigned long long>(need_bytes / (1024ULL * 1024)));
+                        unload_transformer();
+                        unload_vision_encoder();
+                        unload_vae_decoder();
+                        unload_vae_encoder();
+                    }
+                }
             }
         }
     }
@@ -594,11 +635,13 @@ bool QwenModelSet::load_text_encoder(const ModelPaths& paths, const RuntimeConfi
     text_encoder.reset(new ncnn::Net());
     int kvc_layers = 0;
     bool pruned_edit = false;
-    if (!load_text_encoder_net(*text_encoder, text_files, load_cfg, edit_mode, kvc_layers, pruned_edit))
+    bool used_host_fallback = false;
+    uint64_t effective_reserve = 0;
+    if (!load_text_encoder_net(*text_encoder, text_files, load_cfg, edit_mode, kvc_layers, pruned_edit, &effective_reserve))
     {
         unload_text_encoder();
 #if NCNN_VULKAN
-        if (!load_cfg.use_weights_in_host_memory && file_exists)
+        if (can_host_fallback)
         {
             // OOM recovery: evict any remaining resident modules and fall back to host-backed weights
             if (transformer_blocks || vision_encoder || vae_decoder || vae_encoder)
@@ -614,11 +657,12 @@ bool QwenModelSet::load_text_encoder(const ModelPaths& paths, const RuntimeConfi
             log_message(LogLevel::Warn, "model",
                         "text_encoder VRAM load failed; retrying with host-backed weights");
             text_encoder.reset(new ncnn::Net());
-            if (!load_text_encoder_net(*text_encoder, text_files, host_cfg, edit_mode, kvc_layers, pruned_edit))
+            if (!load_text_encoder_net(*text_encoder, text_files, host_cfg, edit_mode, kvc_layers, pruned_edit, &effective_reserve))
             {
                 unload_text_encoder();
                 return false;
             }
+            used_host_fallback = true;
         }
         else
 #endif
@@ -631,12 +675,13 @@ bool QwenModelSet::load_text_encoder(const ModelPaths& paths, const RuntimeConfi
 #endif
     cached_text_bin_ = text_files.bin;
     cached_text_edit_mode_ = edit_mode;
+    cached_text_host_fallback_ = used_host_fallback || (load_cfg.low_vram < 0 && text_encoder->opt.use_weights_in_host_memory);
     text_encoder_kvcache_layers_ = kvc_layers;
     text_encoder_pruned_edit_ = pruned_edit;
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     log_message(LogLevel::Info, "model", "load text_encoder ms=%.1f edit=%d weights=%s reserve=%lluMB",
                 ms, edit_mode ? 1 : 0, text_encoder->opt.use_weights_in_host_memory ? "host" : "vram",
-                static_cast<unsigned long long>(load_cfg.resident_dit_vae_reserve_bytes / (1024ULL * 1024)));
+                static_cast<unsigned long long>(effective_reserve / (1024ULL * 1024)));
     return true;
 }
 
@@ -803,7 +848,18 @@ bool QwenModelSet::load_transformer(const ModelPaths& paths, const RuntimeConfig
             unload_transformer();
             return false;
         }
-        if (!rewrite_qwen_dit_fused_param(control_param, true, qwen_sage_attention_enabled()))
+        const ncnn::VulkanDevice* cn_vkdev = nullptr;
+#if NCNN_VULKAN
+        if (transformer_controlnet->opt.use_vulkan_compute && ncnn::get_gpu_count() > 0)
+        {
+            int dev = transformer_config.vulkan_device_index;
+            if (dev < 0 || dev >= ncnn::get_gpu_count())
+                dev = ncnn::get_default_gpu_index();
+            cn_vkdev = ncnn::get_gpu_device(dev);
+        }
+#endif
+        if (!rewrite_qwen_dit_fused_param(control_param, true, qwen_sage_attention_enabled(),
+                                          cn_vkdev, transformer_controlnet->opt.use_cooperative_matrix))
         {
             fprintf(stderr, "failed to rewrite fused ControlNet param %s\n", controlnet_path.c_str());
             unload_transformer();
@@ -890,6 +946,7 @@ void QwenModelSet::unload_text_encoder()
     text_encoder.reset();
     cached_text_bin_.clear();
     cached_text_edit_mode_ = false;
+    cached_text_host_fallback_ = false;
     text_encoder_kvcache_layers_ = 0;
     text_encoder_pruned_edit_ = false;
 #if NCNN_VULKAN

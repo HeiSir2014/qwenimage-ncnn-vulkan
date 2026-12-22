@@ -203,7 +203,7 @@ static const char* k_vae_add_ns_swish_p1_shader = R"GLSL(
 layout(binding = 0) readonly buffer a_blob { sfp a_data[]; };
 layout(binding = 1) readonly buffer b_blob { sfp b_data[]; };
 layout(binding = 2) buffer sum_blob { sfp sum_data[]; };
-layout(binding = 3) writeonly buffer act_blob { sfp act_data[]; };
+layout(binding = 3) buffer act_blob { sfp act_data[]; };
 layout(binding = 4) readonly buffer scale_blob { float scale_data[]; };
 
 layout(push_constant) uniform parameter
@@ -467,15 +467,14 @@ void main()
         // 3. Online-softmax update in FP32
         if (tx == 0)
         {
-            float m_blk = -1.0e30;
             float sc[8];
             for (int k = 0; k < k_valid; ++k)
-            {
                 sc[k] = (red_smem[ty][k][0] + red_smem[ty][k][1]) * p.scale;
+            float m_blk = sc[0];
+            for (int k = 1; k < k_valid; ++k)
                 m_blk = max(m_blk, sc[k]);
-            }
             const float m_old = m_smem[ty];
-            const float m_new = max(m_old, m_blk);
+            const float m_new = (kv_base == 0) ? m_blk : max(m_old, m_blk);
             const float alpha = (kv_base == 0) ? 0.0 : exp(m_old - m_new);
             float l_blk = 0.0;
             for (int k = 0; k < k_valid; ++k)
@@ -532,11 +531,14 @@ void main()
 }
 )GLSL";
 
+// Tiled shared-memory online-softmax FlashAttention for pack1 (C <= 1152).
+// Mirrors k_vae_flash_attn_p4_shader with (32, 8, 1) workgroups so Q*K^T is computed
+// once per KV tile in shared memory instead of recomputing per output channel chunk.
 static const char* k_vae_flash_attn_p1_shader = R"GLSL(
 #version 450
 
 layout(binding = 0) readonly buffer in_blob { sfp in_data[]; };
-layout(binding = 1) writeonly buffer out_blob { sfp out_data[]; };
+layout(binding = 1) buffer out_blob { sfp out_data[]; };
 
 layout(push_constant) uniform parameter
 {
@@ -547,60 +549,157 @@ layout(push_constant) uniform parameter
     float scale;
 } p;
 
+shared float smem_kv[32][8];
+shared float red_smem[8][8][32];
+shared float m_smem[8];
+shared float l_smem[8];
+shared float alpha_smem[8];
+shared float p_smem[8][8];
+
 void main()
 {
-    const int qi = int(gl_GlobalInvocationID.x);
-    if (qi >= p.N)
-        return;
+    const int tx = int(gl_LocalInvocationID.x); // 0..31 (channel lane)
+    const int ty = int(gl_LocalInvocationID.y); // 0..7  (query within tile)
+    const int qi = int(gl_WorkGroupID.y) * 8 + ty;
+    const int n_reg = (p.C + 31) >> 5;
 
-    // Pass 1: exact online-softmax stats (m_i, l_i) in FP32
-    float m_i = -1.0e30;
-    float l_i = 0.0;
-    for (int j = 0; j < p.N; ++j)
+    float q_reg[36];
+    float o_reg[36];
+    for (int r = 0; r < n_reg; ++r)
     {
-        float dot_val = 0.0;
-        for (int c = 0; c < p.C; ++c)
-        {
-            const float qv = float(buffer_ld1(in_data, c * p.in_cstep + qi));
-            const float kv = float(buffer_ld1(in_data, (p.C + c) * p.in_cstep + j));
-            dot_val += qv * kv;
-        }
-        const float sc = dot_val * p.scale;
-        const float m_new = max(m_i, sc);
-        const float alpha = (j == 0) ? 0.0 : exp(m_i - m_new);
-        l_i = l_i * alpha + exp(sc - m_new);
-        m_i = m_new;
+        const int c_q = r * 32 + tx;
+        o_reg[r] = 0.0;
+        if (qi < p.N && c_q < p.C)
+            q_reg[r] = float(buffer_ld1(in_data, c_q * p.in_cstep + qi));
+        else
+            q_reg[r] = 0.0;
     }
 
-    const float inv_l = 1.0 / max(l_i, 1.0e-30);
-
-    // Pass 2: accumulate output in 32-channel chunks to keep register pressure tiny
-    for (int c_base = 0; c_base < p.C; c_base += 32)
+    if (tx == 0)
     {
-        const int c_lim = min(32, p.C - c_base);
-        float acc[32];
-        for (int u = 0; u < 32; ++u)
-            acc[u] = 0.0;
+        m_smem[ty] = 0.0;
+        l_smem[ty] = 0.0;
+    }
+    barrier();
 
-        for (int j = 0; j < p.N; ++j)
+    const int flat_tid = ty * 32 + tx;
+    const int c_loc = flat_tid >> 3;  // 0..31
+    const int k_loc = flat_tid & 7;   // 0..7
+
+    for (int kv_base = 0; kv_base < p.N; kv_base += 8)
+    {
+        const int k_valid = min(8, p.N - kv_base);
+
+        float partial[8];
+        for (int k = 0; k < 8; ++k)
+            partial[k] = 0.0;
+
+        for (int r = 0; r < n_reg; ++r)
         {
-            float dot_val = 0.0;
-            for (int c = 0; c < p.C; ++c)
-            {
-                const float qv = float(buffer_ld1(in_data, c * p.in_cstep + qi));
-                const float kv = float(buffer_ld1(in_data, (p.C + c) * p.in_cstep + j));
-                dot_val += qv * kv;
-            }
-            const float w = exp(dot_val * p.scale - m_i) * inv_l;
-            for (int u = 0; u < c_lim; ++u)
-            {
-                const float vv = float(buffer_ld1(in_data, (2 * p.C + c_base + u) * p.in_cstep + j));
-                acc[u] += w * vv;
-            }
+            const int c_q = r * 32 + c_loc;
+            const int k_pos = kv_base + k_loc;
+            float kv = 0.0;
+            if (c_q < p.C && k_pos < p.N)
+                kv = float(buffer_ld1(in_data, (p.C + c_q) * p.in_cstep + k_pos));
+            smem_kv[c_loc][k_loc] = kv;
+            barrier();
+
+            const float qv = q_reg[r];
+            for (int k = 0; k < 8; ++k)
+                partial[k] += qv * smem_kv[tx][k];
+            barrier();
         }
 
-        for (int u = 0; u < c_lim; ++u)
-            buffer_st1(out_data, (c_base + u) * p.out_cstep + qi, afp(acc[u]));
+        for (int k = 0; k < 8; ++k)
+            red_smem[ty][k][tx] = partial[k];
+        barrier();
+
+        if (tx < 16)
+        {
+            for (int k = 0; k < 8; ++k)
+                red_smem[ty][k][tx] += red_smem[ty][k][tx + 16];
+        }
+        barrier();
+        if (tx < 8)
+        {
+            for (int k = 0; k < 8; ++k)
+                red_smem[ty][k][tx] += red_smem[ty][k][tx + 8];
+        }
+        barrier();
+        if (tx < 4)
+        {
+            for (int k = 0; k < 8; ++k)
+                red_smem[ty][k][tx] += red_smem[ty][k][tx + 4];
+        }
+        barrier();
+        if (tx < 2)
+        {
+            for (int k = 0; k < 8; ++k)
+                red_smem[ty][k][tx] += red_smem[ty][k][tx + 2];
+        }
+        barrier();
+
+        if (tx == 0)
+        {
+            float sc[8];
+            for (int k = 0; k < k_valid; ++k)
+                sc[k] = (red_smem[ty][k][0] + red_smem[ty][k][1]) * p.scale;
+            float m_blk = sc[0];
+            for (int k = 1; k < k_valid; ++k)
+                m_blk = max(m_blk, sc[k]);
+            const float m_old = m_smem[ty];
+            const float m_new = (kv_base == 0) ? m_blk : max(m_old, m_blk);
+            const float alpha = (kv_base == 0) ? 0.0 : exp(m_old - m_new);
+            float l_blk = 0.0;
+            for (int k = 0; k < k_valid; ++k)
+            {
+                const float pk = exp(sc[k] - m_new);
+                p_smem[ty][k] = pk;
+                l_blk += pk;
+            }
+            for (int k = k_valid; k < 8; ++k)
+                p_smem[ty][k] = 0.0;
+            alpha_smem[ty] = alpha;
+            m_smem[ty] = m_new;
+            l_smem[ty] = l_smem[ty] * alpha + l_blk;
+        }
+        barrier();
+
+        const float alpha = alpha_smem[ty];
+        float pk_reg[8];
+        for (int k = 0; k < 8; ++k)
+            pk_reg[k] = p_smem[ty][k];
+
+        for (int r = 0; r < n_reg; ++r)
+        {
+            const int c_q = r * 32 + c_loc;
+            const int k_pos = kv_base + k_loc;
+            float vv = 0.0;
+            if (c_q < p.C && k_pos < p.N)
+                vv = float(buffer_ld1(in_data, (2 * p.C + c_q) * p.in_cstep + k_pos));
+            smem_kv[c_loc][k_loc] = vv;
+            barrier();
+
+            if (qi < p.N && (r * 32 + tx) < p.C)
+            {
+                float acc = o_reg[r] * alpha;
+                for (int k = 0; k < 8; ++k)
+                    acc += pk_reg[k] * smem_kv[tx][k];
+                o_reg[r] = acc;
+            }
+            barrier();
+        }
+    }
+
+    if (qi < p.N)
+    {
+        const float inv_l = 1.0 / max(l_smem[ty], 1.0e-30);
+        for (int r = 0; r < n_reg; ++r)
+        {
+            const int c_q = r * 32 + tx;
+            if (c_q < p.C)
+                buffer_st1(out_data, c_q * p.out_cstep + qi, afp(o_reg[r] * inv_l));
+        }
     }
 }
 )GLSL";
@@ -1244,7 +1343,7 @@ public:
                 for (int c = 0; c < channels_; c++)
                     dot_val += qp[c] * kp[c];
                 const float sc = dot_val * scale;
-                const float m_new = std::max(m_i, sc);
+                const float m_new = (j == 0) ? sc : std::max(m_i, sc);
                 const float alpha = (j == 0) ? 0.f : expf(m_i - m_new);
                 const float pk = expf(sc - m_new);
                 l_i = l_i * alpha + pk;
@@ -1264,8 +1363,8 @@ public:
     {
         if (!opt.use_vulkan_compute)
             return 0;
-        pipe_p4_ = get_or_build_vae_pipe(vkdev, opt, "vae_flash_attn_p4", k_vae_flash_attn_p4_shader, 32, 8, 1);
-        pipe_p1_ = get_or_build_vae_pipe(vkdev, opt, "vae_flash_attn_p1", k_vae_flash_attn_p1_shader, 64, 1, 1);
+        pipe_p4_ = get_or_build_vae_pipe(vkdev, opt, "vae_flash_attn_p4_v2", k_vae_flash_attn_p4_shader, 32, 8, 1);
+        pipe_p1_ = get_or_build_vae_pipe(vkdev, opt, "vae_flash_attn_p1_v2", k_vae_flash_attn_p1_shader, 32, 8, 1);
         return (pipe_p4_ && pipe_p1_) ? 0 : -1;
     }
 
@@ -1313,7 +1412,7 @@ public:
             return 0;
         }
 
-        if (elempack == 1 && pipe_p1_)
+        if (elempack == 1 && channels_ <= 1152 && pipe_p1_)
         {
             std::vector<ncnn::VkMat> bindings = {bottom_blob, top_blob};
             std::vector<ncnn::vk_constant_type> constants(5);
@@ -1324,8 +1423,8 @@ public:
             constants[4].f = scale;
 
             ncnn::VkMat dispatcher;
-            dispatcher.w = N;
-            dispatcher.h = 1;
+            dispatcher.w = 32;
+            dispatcher.h = N;
             dispatcher.d = 1;
             dispatcher.c = 1;
             cmd.record_pipeline(pipe_p1_, bindings, constants, dispatcher);
@@ -1686,6 +1785,8 @@ bool rewrite_qwen_vae_fused_param(std::string& param)
             if (r0_w != -1 || r0_c != 1 || r0_h <= 0 || (r0_h % 3) != 0)
                 continue;
             const int channels = r0_h / 3;
+            if (channels > 1152)
+                continue;
 
             int p1_ord = -1, p2_ord = -1, sl_axis = -1;
             const std::string* p1a = find_vae_attr(n1, "0");
@@ -1711,7 +1812,7 @@ bool rewrite_qwen_vae_fused_param(std::string& param)
             if (n5.bottoms[0] != n4.tops[0] || bottom_use[n4.tops[0]] != 1) continue;
             if (n6.bottoms[0] != n5.tops[0] || bottom_use[n5.tops[0]] != 1) continue;
 
-            const std::string in_blob = n0.bottoms[0];
+            std::string in_blob = n0.bottoms[0];
             const std::string out_blob = n6.tops[0];
             const std::string shape_blob = n6.bottoms[1];
             const std::string sdpa_name = n3.name;
@@ -1721,7 +1822,7 @@ bool rewrite_qwen_vae_fused_param(std::string& param)
             {
                 for (size_t s = 0; s < nodes.size(); ++s)
                 {
-                    if (nodes[s].removed || nodes[s].type != "Split" || nodes[s].bottom_count != 1)
+                    if (nodes[s].removed || nodes[s].type != "Split" || nodes[s].bottom_count != 1 || nodes[s].top_count < 2)
                         continue;
                     auto it = std::find(nodes[s].tops.begin(), nodes[s].tops.end(), shape_blob);
                     if (it == nodes[s].tops.end())
@@ -1733,6 +1834,8 @@ bool rewrite_qwen_vae_fused_param(std::string& param)
                         const std::string sp_in = nodes[s].bottoms[0];
                         const std::string sp_only = nodes[s].tops[0];
                         nodes[s].removed = true;
+                        if (in_blob == sp_only)
+                            in_blob = sp_in;
                         for (auto& consumer : nodes)
                         {
                             if (consumer.removed)

@@ -1293,7 +1293,7 @@ void main()
         vec4 v = vec4(buffer_ld4(bottom_blob_data, row_base + k));
 #ifdef QUANT_ACT_SWIGLU
         vec4 u = vec4(buffer_ld4(up_blob_data, row_base + k));
-        v = (v / (vec4(1.0) + exp(-v))) * u;
+        v = (v / (vec4(1.0) + exp(min(-v, vec4(88.0))))) * u;
 #endif
 #ifdef QUANT_ACT_SMOOTH
         v *= smooth_inv_s_data[k];
@@ -1331,10 +1331,10 @@ void main()
         vec4 v2 = vec4(buffer_ld4(bottom_blob_data, row_base + k0 + 2));
         vec4 v3 = vec4(buffer_ld4(bottom_blob_data, row_base + k0 + 3));
 #ifdef QUANT_ACT_SWIGLU
-        v0 = (v0 / (vec4(1.0) + exp(-v0))) * vec4(buffer_ld4(up_blob_data, row_base + k0 + 0));
-        v1 = (v1 / (vec4(1.0) + exp(-v1))) * vec4(buffer_ld4(up_blob_data, row_base + k0 + 1));
-        v2 = (v2 / (vec4(1.0) + exp(-v2))) * vec4(buffer_ld4(up_blob_data, row_base + k0 + 2));
-        v3 = (v3 / (vec4(1.0) + exp(-v3))) * vec4(buffer_ld4(up_blob_data, row_base + k0 + 3));
+        v0 = (v0 / (vec4(1.0) + exp(min(-v0, vec4(88.0))))) * vec4(buffer_ld4(up_blob_data, row_base + k0 + 0));
+        v1 = (v1 / (vec4(1.0) + exp(min(-v1, vec4(88.0))))) * vec4(buffer_ld4(up_blob_data, row_base + k0 + 1));
+        v2 = (v2 / (vec4(1.0) + exp(min(-v2, vec4(88.0))))) * vec4(buffer_ld4(up_blob_data, row_base + k0 + 2));
+        v3 = (v3 / (vec4(1.0) + exp(min(-v3, vec4(88.0))))) * vec4(buffer_ld4(up_blob_data, row_base + k0 + 3));
 #endif
         v0 *= inv_scale;
         v1 *= inv_scale;
@@ -1369,7 +1369,7 @@ void main()
         float v = float(buffer_ld1(bottom_blob_data, row_base + k));
 #ifdef QUANT_ACT_SWIGLU
         float u = float(buffer_ld1(up_blob_data, row_base + k));
-        v = (v / (1.0 + exp(-v))) * u;
+        v = ((v < -88.0) ? 0.0 : (v / (1.0 + exp(-v)))) * u;
 #endif
 #ifdef QUANT_ACT_SMOOTH
         v *= smooth_inv_s_data[k];
@@ -1396,10 +1396,10 @@ void main()
         float v2 = float(buffer_ld1(bottom_blob_data, row_base + k0 + 2));
         float v3 = float(buffer_ld1(bottom_blob_data, row_base + k0 + 3));
 #ifdef QUANT_ACT_SWIGLU
-        v0 = (v0 / (1.0 + exp(-v0))) * float(buffer_ld1(up_blob_data, row_base + k0 + 0));
-        v1 = (v1 / (1.0 + exp(-v1))) * float(buffer_ld1(up_blob_data, row_base + k0 + 1));
-        v2 = (v2 / (1.0 + exp(-v2))) * float(buffer_ld1(up_blob_data, row_base + k0 + 2));
-        v3 = (v3 / (1.0 + exp(-v3))) * float(buffer_ld1(up_blob_data, row_base + k0 + 3));
+        v0 = ((v0 < -88.0) ? 0.0 : (v0 / (1.0 + exp(-v0)))) * float(buffer_ld1(up_blob_data, row_base + k0 + 0));
+        v1 = ((v1 < -88.0) ? 0.0 : (v1 / (1.0 + exp(-v1)))) * float(buffer_ld1(up_blob_data, row_base + k0 + 1));
+        v2 = ((v2 < -88.0) ? 0.0 : (v2 / (1.0 + exp(-v2)))) * float(buffer_ld1(up_blob_data, row_base + k0 + 2));
+        v3 = ((v3 < -88.0) ? 0.0 : (v3 / (1.0 + exp(-v3)))) * float(buffer_ld1(up_blob_data, row_base + k0 + 3));
 #endif
         v0 *= inv_scale;
         v1 *= inv_scale;
@@ -1990,10 +1990,10 @@ void main()
                 vec4 v1 = vec4(buffer_ld4(bottom_blob_data, row_base + 1));
                 vec4 v2 = vec4(buffer_ld4(bottom_blob_data, row_base + 2));
                 vec4 v3 = vec4(buffer_ld4(bottom_blob_data, row_base + 3));
-                v0 = (v0 / (vec4(1.0) + exp(-v0))) * vec4(buffer_ld4(up_blob_data, row_base + 0));
-                v1 = (v1 / (vec4(1.0) + exp(-v1))) * vec4(buffer_ld4(up_blob_data, row_base + 1));
-                v2 = (v2 / (vec4(1.0) + exp(-v2))) * vec4(buffer_ld4(up_blob_data, row_base + 2));
-                v3 = (v3 / (vec4(1.0) + exp(-v3))) * vec4(buffer_ld4(up_blob_data, row_base + 3));
+                v0 = (v0 / (vec4(1.0) + exp(min(-v0, vec4(88.0))))) * vec4(buffer_ld4(up_blob_data, row_base + 0));
+                v1 = (v1 / (vec4(1.0) + exp(min(-v1, vec4(88.0))))) * vec4(buffer_ld4(up_blob_data, row_base + 1));
+                v2 = (v2 / (vec4(1.0) + exp(min(-v2, vec4(88.0))))) * vec4(buffer_ld4(up_blob_data, row_base + 2));
+                v3 = (v3 / (vec4(1.0) + exp(min(-v3, vec4(88.0))))) * vec4(buffer_ld4(up_blob_data, row_base + 3));
                 A_tile[kl + 0][rb] = f16vec4(v0 * smooth_data[k0 + 0]);
                 A_tile[kl + 1][rb] = f16vec4(v1 * smooth_data[k0 + 1]);
                 A_tile[kl + 2][rb] = f16vec4(v2 * smooth_data[k0 + 2]);
@@ -2057,10 +2057,10 @@ void main()
             float u2 = (gm0 + 2 < p.M) ? float(buffer_ld1(up_blob_data, (gm0 + 2) * p.K + k)) : 0.0;
             float u3 = (gm0 + 3 < p.M) ? float(buffer_ld1(up_blob_data, (gm0 + 3) * p.K + k)) : 0.0;
             A_tile[kl][rb] = f16vec4(
-                (gm0 + 0 < p.M) ? (g0 / (1.0 + exp(-g0))) * u0 * sm : 0.0,
-                (gm0 + 1 < p.M) ? (g1 / (1.0 + exp(-g1))) * u1 * sm : 0.0,
-                (gm0 + 2 < p.M) ? (g2 / (1.0 + exp(-g2))) * u2 * sm : 0.0,
-                (gm0 + 3 < p.M) ? (g3 / (1.0 + exp(-g3))) * u3 * sm : 0.0
+                (gm0 + 0 < p.M && g0 >= -88.0) ? (g0 / (1.0 + exp(-g0))) * u0 * sm : 0.0,
+                (gm0 + 1 < p.M && g1 >= -88.0) ? (g1 / (1.0 + exp(-g1))) * u1 * sm : 0.0,
+                (gm0 + 2 < p.M && g2 >= -88.0) ? (g2 / (1.0 + exp(-g2))) * u2 * sm : 0.0,
+                (gm0 + 3 < p.M && g3 >= -88.0) ? (g3 / (1.0 + exp(-g3))) * u3 * sm : 0.0
             );
 #else
             A_tile[kl][rb] = f16vec4(
@@ -2253,10 +2253,10 @@ void main()
                 vec4 v1 = vec4(buffer_ld4(bottom_blob_data, row_base + 1));
                 vec4 v2 = vec4(buffer_ld4(bottom_blob_data, row_base + 2));
                 vec4 v3 = vec4(buffer_ld4(bottom_blob_data, row_base + 3));
-                v0 = (v0 / (vec4(1.0) + exp(-v0))) * vec4(buffer_ld4(up_blob_data, row_base + 0));
-                v1 = (v1 / (vec4(1.0) + exp(-v1))) * vec4(buffer_ld4(up_blob_data, row_base + 1));
-                v2 = (v2 / (vec4(1.0) + exp(-v2))) * vec4(buffer_ld4(up_blob_data, row_base + 2));
-                v3 = (v3 / (vec4(1.0) + exp(-v3))) * vec4(buffer_ld4(up_blob_data, row_base + 3));
+                v0 = (v0 / (vec4(1.0) + exp(min(-v0, vec4(88.0))))) * vec4(buffer_ld4(up_blob_data, row_base + 0));
+                v1 = (v1 / (vec4(1.0) + exp(min(-v1, vec4(88.0))))) * vec4(buffer_ld4(up_blob_data, row_base + 1));
+                v2 = (v2 / (vec4(1.0) + exp(min(-v2, vec4(88.0))))) * vec4(buffer_ld4(up_blob_data, row_base + 2));
+                v3 = (v3 / (vec4(1.0) + exp(min(-v3, vec4(88.0))))) * vec4(buffer_ld4(up_blob_data, row_base + 3));
                 A_tile[kl + 0][rb] = f16vec4(v0 * smooth_data[k0 + 0]);
                 A_tile[kl + 1][rb] = f16vec4(v1 * smooth_data[k0 + 1]);
                 A_tile[kl + 2][rb] = f16vec4(v2 * smooth_data[k0 + 2]);
@@ -2320,10 +2320,10 @@ void main()
             float u2 = (gm0 + 2 < p.M) ? float(buffer_ld1(up_blob_data, (gm0 + 2) * p.K + k)) : 0.0;
             float u3 = (gm0 + 3 < p.M) ? float(buffer_ld1(up_blob_data, (gm0 + 3) * p.K + k)) : 0.0;
             A_tile[kl][rb] = f16vec4(
-                (gm0 + 0 < p.M) ? (g0 / (1.0 + exp(-g0))) * u0 * sm : 0.0,
-                (gm0 + 1 < p.M) ? (g1 / (1.0 + exp(-g1))) * u1 * sm : 0.0,
-                (gm0 + 2 < p.M) ? (g2 / (1.0 + exp(-g2))) * u2 * sm : 0.0,
-                (gm0 + 3 < p.M) ? (g3 / (1.0 + exp(-g3))) * u3 * sm : 0.0
+                (gm0 + 0 < p.M && g0 >= -88.0) ? (g0 / (1.0 + exp(-g0))) * u0 * sm : 0.0,
+                (gm0 + 1 < p.M && g1 >= -88.0) ? (g1 / (1.0 + exp(-g1))) * u1 * sm : 0.0,
+                (gm0 + 2 < p.M && g2 >= -88.0) ? (g2 / (1.0 + exp(-g2))) * u2 * sm : 0.0,
+                (gm0 + 3 < p.M && g3 >= -88.0) ? (g3 / (1.0 + exp(-g3))) * u3 * sm : 0.0
             );
 #else
             A_tile[kl][rb] = f16vec4(
@@ -2753,7 +2753,8 @@ int QuantGemm::forward(const std::vector<ncnn::Mat>& bottom_blobs, std::vector<n
             {
                 const float g = bf16_bits_to_f32(gp[k]);
                 const float u = bf16_bits_to_f32(up_p[k]);
-                dst[k] = f32_to_bf16_bits((g / (1.0f + std::exp(-g))) * u);
+                const float s = (g < -88.0f) ? 0.0f : (g / (1.0f + std::exp(-g)));
+                dst[k] = f32_to_bf16_bits(s * u);
             }
         }
         else
@@ -2762,7 +2763,11 @@ int QuantGemm::forward(const std::vector<ncnn::Mat>& bottom_blobs, std::vector<n
             const float* up_p = up.row(m);
             float* dst = fused.row(m);
             for (int k = 0; k < K_; k++)
-                dst[k] = (gp[k] / (1.0f + std::exp(-gp[k]))) * up_p[k];
+            {
+                const float g = gp[k];
+                const float s = (g < -88.0f) ? 0.0f : (g / (1.0f + std::exp(-g)));
+                dst[k] = s * up_p[k];
+            }
         }
     }
     return forward_cpu_single(fused, top_blobs[0], opt);
@@ -2929,7 +2934,7 @@ int QuantGemm::create_pipeline(const ncnn::Option& opt)
     use_w4a8_int8_ = false;
     has_smooth_ = (qtype_ == kQTypeQ4_SQ || qtype_ == kQTypeQ8_SQ);
     const bool quant_act_smooth = has_smooth_ && !smooth_is_identity_;
-    calib_enabled_ = (env_calib_out_path() != nullptr);
+    calib_enabled_ = (env_calib_out_path() != nullptr) && !fuse_swiglu_;
 
     // 64x128x32 FP16 coopmat tile uses (64*40 + 128*40)*2 + 1024*4 = 19,456 bytes shared memory
     // 64x128x64 INT8 coopmat tile reuses A_tile for epilogue -> (64*20 + 128*20)*4 = 15,360 bytes (15.0 KB)
@@ -3436,7 +3441,7 @@ int QuantGemm::forward(const std::vector<ncnn::VkMat>& bottom_blobs, std::vector
                 }
             }
         }
-        if (act_quant_audit_enabled())
+        if (cache_allowed && act_quant_audit_enabled())
         {
             if (cache_hit)
                 g_act_quant_audit.hits.fetch_add(1, std::memory_order_relaxed);

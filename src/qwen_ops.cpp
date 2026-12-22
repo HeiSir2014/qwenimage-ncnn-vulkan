@@ -122,7 +122,7 @@ bool qwen_sage_attention_available(const ncnn::VulkanDevice* vkdev, const ncnn::
         && (vkdev->info.support_subgroup_ops() & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT)
         && (vkdev->info.support_subgroup_ops() & VK_SUBGROUP_FEATURE_SHUFFLE_BIT)
         && (vkdev->info.support_subgroup_ops() & VK_SUBGROUP_FEATURE_VOTE_BIT)
-        && vkdev->info.max_shared_memory_size() >= 21000;
+        && vkdev->info.max_shared_memory_size() >= 22528;
 
     if (!int8_cm_ok)
         return false;
@@ -143,11 +143,10 @@ bool qwen_sage_attention_available(const ncnn::VulkanDevice* vkdev, const ncnn::
 
 static const char* k_qwen_adaln_affine_p1_shader = R"GLSL(
 #version 450
-#extension GL_KHR_shader_subgroup_arithmetic : require
 
 layout (binding = 0) readonly buffer x_blob { sfp x_data[]; };
 layout (binding = 1) readonly buffer s_blob { sfp s_data[]; };
-layout (binding = 2) writeonly buffer out_blob { sfp out_data[]; };
+layout (binding = 2) buffer out_blob { sfp out_data[]; };
 
 layout (push_constant) uniform parameter
 {
@@ -157,8 +156,8 @@ layout (push_constant) uniform parameter
     float eps;
 } p;
 
-shared float sh_sum[8];
-shared float sh_sq[8];
+shared float sh_sum[256];
+shared float sh_sq[256];
 
 void main()
 {
@@ -167,8 +166,6 @@ void main()
         return;
 
     const int tid = int(gl_LocalInvocationID.x); // 0..255
-    const int sg_id = tid >> 5;
-    const int lane = tid & 31;
     const int base = row * p.W;
 
     float sum = 0.0;
@@ -180,25 +177,22 @@ void main()
         sq += v * v;
     }
 
-    sum = subgroupAdd(sum);
-    sq = subgroupAdd(sq);
-    if (lane == 0)
-    {
-        sh_sum[sg_id] = sum;
-        sh_sq[sg_id] = sq;
-    }
+    sh_sum[tid] = sum;
+    sh_sq[tid] = sq;
     barrier();
-
-    float total_sum = 0.0;
-    float total_sq = 0.0;
-    for (int i = 0; i < 8; ++i)
+    for (int stride = 128; stride > 0; stride >>= 1)
     {
-        total_sum += sh_sum[i];
-        total_sq += sh_sq[i];
+        if (tid < stride)
+        {
+            sh_sum[tid] += sh_sum[tid + stride];
+            sh_sq[tid] += sh_sq[tid + stride];
+        }
+        barrier();
     }
+
     const float inv_w = 1.0 / float(p.W);
-    const float mean = total_sum * inv_w;
-    const float var = max(total_sq * inv_w - mean * mean, 0.0);
+    const float mean = sh_sum[0] * inv_w;
+    const float var = max(sh_sq[0] * inv_w - mean * mean, 0.0);
     const float inv_std = inversesqrt(var + p.eps);
 
     const int s_base = (p.scale_broadcast != 0) ? 0 : base;
@@ -214,7 +208,6 @@ void main()
 
 static const char* k_qwen_adaln_affine_p4_bcast_shader = R"GLSL(
 #version 450
-#extension GL_KHR_shader_subgroup_arithmetic : require
 
 layout (binding = 0) readonly buffer x_blob { sfpvec4 x_data[]; };
 layout (binding = 1) readonly buffer s_blob { sfp s_data[]; };
@@ -228,8 +221,8 @@ layout (push_constant) uniform parameter
     float eps;
 } p;
 
-shared vec4 sh_sum[8];
-shared vec4 sh_sq[8];
+shared vec4 sh_sum[256];
+shared vec4 sh_sq[256];
 
 void main()
 {
@@ -238,8 +231,6 @@ void main()
         return;
 
     const int tid = int(gl_LocalInvocationID.x); // 0..255
-    const int sg_id = tid >> 5;
-    const int lane = tid & 31;
     const int base = row * p.W;
 
     vec4 sum = vec4(0.0);
@@ -251,25 +242,22 @@ void main()
         sq += v * v;
     }
 
-    sum = subgroupAdd(sum);
-    sq = subgroupAdd(sq);
-    if (lane == 0)
-    {
-        sh_sum[sg_id] = sum;
-        sh_sq[sg_id] = sq;
-    }
+    sh_sum[tid] = sum;
+    sh_sq[tid] = sq;
     barrier();
-
-    vec4 total_sum = vec4(0.0);
-    vec4 total_sq = vec4(0.0);
-    for (int i = 0; i < 8; ++i)
+    for (int stride = 128; stride > 0; stride >>= 1)
     {
-        total_sum += sh_sum[i];
-        total_sq += sh_sq[i];
+        if (tid < stride)
+        {
+            sh_sum[tid] += sh_sum[tid + stride];
+            sh_sq[tid] += sh_sq[tid + stride];
+        }
+        barrier();
     }
+
     const float inv_w = 1.0 / float(p.W);
-    const vec4 mean = total_sum * inv_w;
-    const vec4 var = max(total_sq * inv_w - mean * mean, vec4(0.0));
+    const vec4 mean = sh_sum[0] * inv_w;
+    const vec4 var = max(sh_sq[0] * inv_w - mean * mean, vec4(0.0));
     const vec4 inv_std = inversesqrt(var + vec4(p.eps));
 
     for (int col = tid; col < p.W; col += 256)
@@ -284,7 +272,6 @@ void main()
 
 static const char* k_qwen_adaln_affine_p4_full_shader = R"GLSL(
 #version 450
-#extension GL_KHR_shader_subgroup_arithmetic : require
 
 layout (binding = 0) readonly buffer x_blob { sfpvec4 x_data[]; };
 layout (binding = 1) readonly buffer s_blob { sfpvec4 s_data[]; };
@@ -298,8 +285,8 @@ layout (push_constant) uniform parameter
     float eps;
 } p;
 
-shared vec4 sh_sum[8];
-shared vec4 sh_sq[8];
+shared vec4 sh_sum[256];
+shared vec4 sh_sq[256];
 
 void main()
 {
@@ -308,8 +295,6 @@ void main()
         return;
 
     const int tid = int(gl_LocalInvocationID.x);
-    const int sg_id = tid >> 5;
-    const int lane = tid & 31;
     const int base = row * p.W;
 
     vec4 sum = vec4(0.0);
@@ -321,25 +306,22 @@ void main()
         sq += v * v;
     }
 
-    sum = subgroupAdd(sum);
-    sq = subgroupAdd(sq);
-    if (lane == 0)
-    {
-        sh_sum[sg_id] = sum;
-        sh_sq[sg_id] = sq;
-    }
+    sh_sum[tid] = sum;
+    sh_sq[tid] = sq;
     barrier();
-
-    vec4 total_sum = vec4(0.0);
-    vec4 total_sq = vec4(0.0);
-    for (int i = 0; i < 8; ++i)
+    for (int stride = 128; stride > 0; stride >>= 1)
     {
-        total_sum += sh_sum[i];
-        total_sq += sh_sq[i];
+        if (tid < stride)
+        {
+            sh_sum[tid] += sh_sum[tid + stride];
+            sh_sq[tid] += sh_sq[tid + stride];
+        }
+        barrier();
     }
+
     const float inv_w = 1.0 / float(p.W);
-    const vec4 mean = total_sum * inv_w;
-    const vec4 var = max(total_sq * inv_w - mean * mean, vec4(0.0));
+    const vec4 mean = sh_sum[0] * inv_w;
+    const vec4 var = max(sh_sq[0] * inv_w - mean * mean, vec4(0.0));
     const vec4 inv_std = inversesqrt(var + vec4(p.eps));
 
     for (int col = tid; col < p.W; col += 256)
@@ -363,7 +345,7 @@ static const char* k_qwen_adaln_gate_p1_shader = R"GLSL(
 layout (binding = 0) readonly buffer r_blob { sfp r_data[]; };
 layout (binding = 1) readonly buffer x_blob { sfp x_data[]; };
 layout (binding = 2) readonly buffer g_blob { sfp g_data[]; };
-layout (binding = 3) writeonly buffer out_blob { sfp out_data[]; };
+layout (binding = 3) buffer out_blob { sfp out_data[]; };
 
 layout (push_constant) uniform parameter
 {
@@ -457,22 +439,25 @@ static const char* k_qwen_swiglu_p1_shader = R"GLSL(
 
 layout (binding = 0) readonly buffer g_blob { sfp g_data[]; };
 layout (binding = 1) readonly buffer u_blob { sfp u_data[]; };
-layout (binding = 2) writeonly buffer out_blob { sfp out_data[]; };
+layout (binding = 2) buffer out_blob { sfp out_data[]; };
 
 layout (push_constant) uniform parameter
 {
-    int N;
+    int W;
+    int H;
 } p;
 
 void main()
 {
-    const int idx = int(gl_GlobalInvocationID.x);
-    if (idx >= p.N)
+    const int col = int(gl_GlobalInvocationID.x);
+    const int row = int(gl_GlobalInvocationID.y);
+    if (col >= p.W || row >= p.H)
         return;
 
+    const int idx = row * p.W + col;
     const float g = float(buffer_ld1(g_data, idx));
     const float u = float(buffer_ld1(u_data, idx));
-    const float s = g / (1.0 + exp(-g));
+    const float s = (g < -88.0) ? 0.0 : (g / (1.0 + exp(-g)));
     buffer_st1(out_data, idx, afp(s * u));
 }
 )GLSL";
@@ -486,18 +471,21 @@ layout (binding = 2) writeonly buffer out_blob { sfpvec4 out_data[]; };
 
 layout (push_constant) uniform parameter
 {
-    int N;
+    int W;
+    int H;
 } p;
 
 void main()
 {
-    const int idx = int(gl_GlobalInvocationID.x);
-    if (idx >= p.N)
+    const int col = int(gl_GlobalInvocationID.x);
+    const int row = int(gl_GlobalInvocationID.y);
+    if (col >= p.W || row >= p.H)
         return;
 
+    const int idx = row * p.W + col;
     const vec4 g = vec4(buffer_ld4(g_data, idx));
     const vec4 u = vec4(buffer_ld4(u_data, idx));
-    const vec4 s = g / (vec4(1.0) + exp(-g));
+    const vec4 s = g / (vec4(1.0) + exp(min(-g, vec4(88.0))));
     buffer_st4(out_data, idx, afpvec4(s * u));
 }
 )GLSL";
@@ -2021,10 +2009,10 @@ public:
         one_blob_only = false;
         support_inplace = false;
         support_vulkan = true;
-        support_packing = true;
+        support_packing = false;
         support_vulkan_packing = true;
-        support_bf16_storage = true;
-        support_fp16_storage = true;
+        support_bf16_storage = false;
+        support_fp16_storage = false;
     }
 
     int load_param(const ncnn::ParamDict& pd) override
@@ -2035,8 +2023,14 @@ public:
 
     int forward(const std::vector<ncnn::Mat>& bottom_blobs, std::vector<ncnn::Mat>& top_blobs, const ncnn::Option& opt) const override
     {
+        if (bottom_blobs.size() != 2)
+            return -1;
         const ncnn::Mat& x = bottom_blobs[0];
         const ncnn::Mat& s = bottom_blobs[1];
+        if (x.dims != 2 || s.dims != 2 || x.w <= 0 || x.h <= 0 || s.w != x.w
+            || x.elempack != 1 || s.elempack != 1 || x.elemsize != 4u || s.elemsize != 4u
+            || (s.h != 1 && s.h != x.h))
+            return -1;
         ncnn::Mat& out = top_blobs[0];
         out.create(x.w, x.h, x.elemsize, opt.blob_allocator);
         if (out.empty())
@@ -2063,9 +2057,9 @@ public:
     {
         if (!opt.use_vulkan_compute)
             return 0;
-        pipe_p1_ = get_or_build_qwen_pipe(vkdev, opt, "adaln_aff_p1", k_qwen_adaln_affine_p1_shader, "", 256, 1, 1);
-        pipe_p4_bcast_ = get_or_build_qwen_pipe(vkdev, opt, "adaln_aff_p4b", k_qwen_adaln_affine_p4_bcast_shader, "", 256, 1, 1);
-        pipe_p4_full_ = get_or_build_qwen_pipe(vkdev, opt, "adaln_aff_p4f", k_qwen_adaln_affine_p4_full_shader, "", 256, 1, 1);
+        pipe_p1_ = get_or_build_qwen_pipe(vkdev, opt, "adaln_aff_p1_v2", k_qwen_adaln_affine_p1_shader, "", 256, 1, 1);
+        pipe_p4_bcast_ = get_or_build_qwen_pipe(vkdev, opt, "adaln_aff_p4b_v2", k_qwen_adaln_affine_p4_bcast_shader, "", 256, 1, 1);
+        pipe_p4_full_ = get_or_build_qwen_pipe(vkdev, opt, "adaln_aff_p4f_v2", k_qwen_adaln_affine_p4_full_shader, "", 256, 1, 1);
         return (pipe_p1_ && pipe_p4_bcast_ && pipe_p4_full_) ? 0 : -1;
     }
 
@@ -2079,14 +2073,24 @@ public:
 
     int forward(const std::vector<ncnn::VkMat>& bottom_blobs, std::vector<ncnn::VkMat>& top_blobs, ncnn::VkCompute& cmd, const ncnn::Option& opt) const override
     {
+        if (bottom_blobs.size() != 2)
+            return -1;
         const ncnn::VkMat& x = bottom_blobs[0];
         const ncnn::VkMat& s = bottom_blobs[1];
+        if (x.dims != 2 || s.dims != 2 || x.w <= 0 || x.h <= 0 || s.w != x.w
+            || (x.elempack != 1 && x.elempack != 4))
+            return -1;
+        const bool s_bcast = (s.h == 1 && s.elempack == 1);
+        if (!s_bcast && (s.h != x.h || s.elempack != x.elempack))
+            return -1;
+        if ((x.elemsize / x.elempack) != (s.elemsize / s.elempack))
+            return -1;
+
         ncnn::VkMat& out = top_blobs[0];
         out.create(x.w, x.h, x.elemsize, x.elempack, opt.blob_vkallocator);
         if (out.empty())
             return -100;
 
-        const bool s_bcast = (s.h == 1 && s.elempack == 1);
         ncnn::Pipeline* pipe = nullptr;
         if (x.elempack == 4)
             pipe = s_bcast ? pipe_p4_bcast_ : pipe_p4_full_;
@@ -2124,17 +2128,25 @@ public:
         one_blob_only = false;
         support_inplace = false;
         support_vulkan = true;
-        support_packing = true;
+        support_packing = false;
         support_vulkan_packing = true;
-        support_bf16_storage = true;
-        support_fp16_storage = true;
+        support_bf16_storage = false;
+        support_fp16_storage = false;
     }
 
     int forward(const std::vector<ncnn::Mat>& bottom_blobs, std::vector<ncnn::Mat>& top_blobs, const ncnn::Option& opt) const override
     {
+        if (bottom_blobs.size() != 3)
+            return -1;
         const ncnn::Mat& r = bottom_blobs[0];
         const ncnn::Mat& x = bottom_blobs[1];
         const ncnn::Mat& g = bottom_blobs[2];
+        if (r.dims != 2 || x.dims != 2 || g.dims != 2 || x.w <= 0 || x.h <= 0
+            || r.w != x.w || r.h != x.h || g.w != x.w
+            || r.elempack != 1 || x.elempack != 1 || g.elempack != 1
+            || r.elemsize != 4u || x.elemsize != 4u || g.elemsize != 4u
+            || (g.h != 1 && g.h != x.h))
+            return -1;
         ncnn::Mat& out = top_blobs[0];
         out.create(x.w, x.h, x.elemsize, opt.blob_allocator);
         if (out.empty())
@@ -2157,7 +2169,7 @@ public:
     {
         if (!opt.use_vulkan_compute)
             return 0;
-        pipe_p1_ = get_or_build_qwen_pipe(vkdev, opt, "adaln_gate_p1", k_qwen_adaln_gate_p1_shader, "", 256, 1, 1);
+        pipe_p1_ = get_or_build_qwen_pipe(vkdev, opt, "adaln_gate_p1_v2", k_qwen_adaln_gate_p1_shader, "", 256, 1, 1);
         pipe_p4_bcast_ = get_or_build_qwen_pipe(vkdev, opt, "adaln_gate_p4b", k_qwen_adaln_gate_p4_bcast_shader, "", 256, 1, 1);
         pipe_p4_full_ = get_or_build_qwen_pipe(vkdev, opt, "adaln_gate_p4f", k_qwen_adaln_gate_p4_full_shader, "", 256, 1, 1);
         return (pipe_p1_ && pipe_p4_bcast_ && pipe_p4_full_) ? 0 : -1;
@@ -2173,15 +2185,26 @@ public:
 
     int forward(const std::vector<ncnn::VkMat>& bottom_blobs, std::vector<ncnn::VkMat>& top_blobs, ncnn::VkCompute& cmd, const ncnn::Option& opt) const override
     {
+        if (bottom_blobs.size() != 3)
+            return -1;
         const ncnn::VkMat& r = bottom_blobs[0];
         const ncnn::VkMat& x = bottom_blobs[1];
         const ncnn::VkMat& g = bottom_blobs[2];
+        if (r.dims != 2 || x.dims != 2 || g.dims != 2 || x.w <= 0 || x.h <= 0
+            || r.w != x.w || r.h != x.h || r.elempack != x.elempack || r.elemsize != x.elemsize
+            || g.w != x.w || (x.elempack != 1 && x.elempack != 4))
+            return -1;
+        const bool g_bcast = (g.h == 1 && g.elempack == 1);
+        if (!g_bcast && (g.h != x.h || g.elempack != x.elempack))
+            return -1;
+        if ((x.elemsize / x.elempack) != (g.elemsize / g.elempack))
+            return -1;
+
         ncnn::VkMat& out = top_blobs[0];
         out.create(x.w, x.h, x.elemsize, x.elempack, opt.blob_vkallocator);
         if (out.empty())
             return -100;
 
-        const bool g_bcast = (g.h == 1 && g.elempack == 1);
         ncnn::Pipeline* pipe = nullptr;
         if (x.elempack == 4)
             pipe = g_bcast ? pipe_p4_bcast_ : pipe_p4_full_;
@@ -2217,16 +2240,22 @@ public:
         one_blob_only = false;
         support_inplace = false;
         support_vulkan = true;
-        support_packing = true;
+        support_packing = false;
         support_vulkan_packing = true;
-        support_bf16_storage = true;
-        support_fp16_storage = true;
+        support_bf16_storage = false;
+        support_fp16_storage = false;
     }
 
     int forward(const std::vector<ncnn::Mat>& bottom_blobs, std::vector<ncnn::Mat>& top_blobs, const ncnn::Option& opt) const override
     {
+        if (bottom_blobs.size() != 2)
+            return -1;
         const ncnn::Mat& g = bottom_blobs[0];
         const ncnn::Mat& u = bottom_blobs[1];
+        if (g.dims != 2 || u.dims != 2 || g.w <= 0 || g.h <= 0
+            || u.w != g.w || u.h != g.h
+            || g.elempack != 1 || u.elempack != 1 || g.elemsize != 4u || u.elemsize != 4u)
+            return -1;
         ncnn::Mat& out = top_blobs[0];
         out.create(g.w, g.h, g.elemsize, opt.blob_allocator);
         if (out.empty())
@@ -2237,7 +2266,11 @@ public:
             const float* up = u.row(row);
             float* op = out.row(row);
             for (int c = 0; c < g.w; ++c)
-                op[c] = (gp[c] / (1.0f + std::exp(-gp[c]))) * up[c];
+            {
+                const float gv = gp[c];
+                const float s = (gv < -88.0f) ? 0.0f : (gv / (1.0f + std::exp(-gv)));
+                op[c] = s * up[c];
+            }
         }
         return 0;
     }
@@ -2247,8 +2280,8 @@ public:
     {
         if (!opt.use_vulkan_compute)
             return 0;
-        pipe_p1_ = get_or_build_qwen_pipe(vkdev, opt, "swiglu_p1", k_qwen_swiglu_p1_shader, "", 256, 1, 1);
-        pipe_p4_ = get_or_build_qwen_pipe(vkdev, opt, "swiglu_p4", k_qwen_swiglu_p4_shader, "", 256, 1, 1);
+        pipe_p1_ = get_or_build_qwen_pipe(vkdev, opt, "swiglu_p1_v2", k_qwen_swiglu_p1_shader, "", 256, 1, 1);
+        pipe_p4_ = get_or_build_qwen_pipe(vkdev, opt, "swiglu_p4_v2", k_qwen_swiglu_p4_shader, "", 256, 1, 1);
         return (pipe_p1_ && pipe_p4_) ? 0 : -1;
     }
 
@@ -2261,8 +2294,15 @@ public:
 
     int forward(const std::vector<ncnn::VkMat>& bottom_blobs, std::vector<ncnn::VkMat>& top_blobs, ncnn::VkCompute& cmd, const ncnn::Option& opt) const override
     {
+        if (bottom_blobs.size() != 2)
+            return -1;
         const ncnn::VkMat& g = bottom_blobs[0];
         const ncnn::VkMat& u = bottom_blobs[1];
+        if (g.dims != 2 || u.dims != 2 || g.w <= 0 || g.h <= 0
+            || u.w != g.w || u.h != g.h
+            || (g.elempack != 1 && g.elempack != 4)
+            || u.elempack != g.elempack || u.elemsize != g.elemsize)
+            return -1;
         ncnn::VkMat& out = top_blobs[0];
         out.create(g.w, g.h, g.elemsize, g.elempack, opt.blob_vkallocator);
         if (out.empty())
@@ -2270,12 +2310,13 @@ public:
 
         ncnn::Pipeline* pipe = (g.elempack == 4) ? pipe_p4_ : pipe_p1_;
         std::vector<ncnn::VkMat> bindings = {g, u, out};
-        std::vector<ncnn::vk_constant_type> constants(1);
-        constants[0].i = g.w * g.h;
+        std::vector<ncnn::vk_constant_type> constants(2);
+        constants[0].i = g.w;
+        constants[1].i = g.h;
 
         ncnn::VkMat dispatcher;
-        dispatcher.w = g.w * g.h;
-        dispatcher.h = 1;
+        dispatcher.w = g.w;
+        dispatcher.h = g.h;
         dispatcher.c = 1;
         cmd.record_pipeline(pipe, bindings, constants, dispatcher);
         return 0;
@@ -3005,6 +3046,9 @@ public:
             return -1;
 
         const size_t scalar_esize = x.elemsize / x.elempack;
+        if ((cos_cache.elemsize / cos_cache.elempack) != scalar_esize
+            || (sin_cache.elemsize / sin_cache.elempack) != scalar_esize)
+            return -1;
         ncnn::VkMat& out = top_blobs[0];
         out.create(128, T, heads, scalar_esize, 1, opt.blob_vkallocator);
         if (out.empty())
@@ -3120,7 +3164,7 @@ static bool parse_param_node(const std::string& line, ParamNode& node)
     return true;
 }
 
-static bool qwen_swiglu_gemm_fuse_enabled()
+static bool qwen_swiglu_gemm_fuse_enabled(const ncnn::VulkanDevice* vkdev, bool use_cooperative_matrix)
 {
     if (const char* calib = std::getenv("QWEN_CALIB_OUT"); calib && calib[0] != '\0')
         return false;
@@ -3134,34 +3178,38 @@ static bool qwen_swiglu_gemm_fuse_enabled()
     // Vertical SwiGLU+QuantGemm fusion is a pure win on INT8 16x16x32 CoopMat GPUs
     // (fuses silu(gate)*up into the 1D O(M*K) k_quant_act_i8 pass, eliminating the
     // intermediate [M, 12288] BF16 round-trip with zero redundant work).
-    // On SIMT GPUs without INT8 CoopMat (e.g. Apple Silicon / MoltenVK), fusing into
-    // the GEMM K-loop causes all N/128=32 column tiles to re-read gate+up and recompute
-    // exp() 32x, so stay unfused there unless explicitly forced via QWEN_SWIGLU_GEMM_FUSE=1.
-    if (ncnn::get_gpu_count() > 0)
+    // On SIMT GPUs without INT8 CoopMat (e.g. Apple Silicon / MoltenVK) or CPU mode
+    // (vkdev == nullptr), stay unfused unless explicitly forced via QWEN_SWIGLU_GEMM_FUSE=1.
+    if (vkdev && use_cooperative_matrix
+        && vkdev->info.support_VK_KHR_cooperative_matrix()
+        && vkdev->info.support_int8_cooperative_matrix()
+        && vkdev->info.support_int8_storage()
+        && vkdev->info.support_int8_arithmetic()
+        && (vkdev->info.support_subgroup_ops() & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT)
+        && vkdev->info.max_shared_memory_size() >= 15360
+        && vkdev->info.subgroup_size() == 32)
     {
-        const ncnn::VulkanDevice* vkdev = ncnn::get_gpu_device(ncnn::get_default_gpu_index());
-        if (vkdev
-            && vkdev->info.support_VK_KHR_cooperative_matrix()
-            && vkdev->info.support_int8_cooperative_matrix()
-            && vkdev->info.support_int8_storage()
-            && vkdev->info.support_int8_arithmetic()
-            && (vkdev->info.support_subgroup_ops() & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT)
-            && vkdev->info.subgroup_size() == 32)
-        {
-            int cm_M = 0, cm_N = 0, cm_K = 0, cm_sg = 0;
-            vkdev->info.get_optimal_cooperative_matrix_mnk(
-                64, 128, 32,
-                VK_COMPONENT_TYPE_SINT8_KHR, VK_COMPONENT_TYPE_SINT32_KHR,
-                VK_SCOPE_SUBGROUP_KHR, cm_M, cm_N, cm_K, cm_sg);
-            if (cm_M == 16 && cm_N == 16 && cm_K == 32)
-                return true;
-        }
+        int cm_M = 0, cm_N = 0, cm_K = 0, cm_sg = 0;
+        vkdev->info.get_optimal_cooperative_matrix_mnk(
+            64, 128, 32,
+            VK_COMPONENT_TYPE_SINT8_KHR, VK_COMPONENT_TYPE_SINT32_KHR,
+            VK_SCOPE_SUBGROUP_KHR, cm_M, cm_N, cm_K, cm_sg);
+        if (cm_M == 16 && cm_N == 16 && cm_K == 32)
+            return true;
     }
+#else
+    (void)vkdev;
+    (void)use_cooperative_matrix;
 #endif
     return false;
 }
 
-bool rewrite_qwen_dit_fused_param(std::string& param, bool enable_adaln_swiglu, bool enable_sage)
+bool rewrite_qwen_dit_fused_param(
+    std::string& param,
+    bool enable_adaln_swiglu,
+    bool enable_sage,
+    const ncnn::VulkanDevice* vkdev,
+    bool use_cooperative_matrix)
 {
     if (!enable_adaln_swiglu && !enable_sage)
         return true;
@@ -3210,7 +3258,7 @@ bool rewrite_qwen_dit_fused_param(std::string& param, bool enable_adaln_swiglu, 
         if (env && env[0] != '\0' && std::strcmp(env, "0") != 0)
             enable_qkv_fuse = false;
     }
-    const bool enable_swiglu_gemm_fuse = qwen_swiglu_gemm_fuse_enabled();
+    const bool enable_swiglu_gemm_fuse = qwen_swiglu_gemm_fuse_enabled(vkdev, use_cooperative_matrix);
 
     // 1. Fuse LayerNorm(2=0) + BinaryOp(add 1) + BinaryOp(mul) -> QwenAdaLNAffine
     if (enable_adaln_swiglu)
@@ -3490,7 +3538,7 @@ bool rewrite_qwen_dit_fused_param(std::string& param, bool enable_adaln_swiglu, 
             const std::string pm_bottom = pm.bottoms[0];
             const std::string pm_top = pm.tops[0];
             const int prod = find_producer(pm_bottom);
-            if (prod < 0 || nodes[prod].type != "RMSNorm")
+            if (prod < 0 || nodes[prod].type != "RMSNorm" || !has_attr(nodes[prod], "0=128"))
                 continue;
             if (count_consumers(pm_top) != 1)
                 continue;
@@ -3545,7 +3593,9 @@ bool rewrite_qwen_te_fused_param(
     bool prune_edit_inputs,
     bool enable_layout_fuse,
     int* out_kvcache_layers,
-    bool* out_pruned_edit)
+    bool* out_pruned_edit,
+    const ncnn::VulkanDevice* vkdev,
+    bool use_cooperative_matrix)
 {
     if (out_kvcache_layers) *out_kvcache_layers = 0;
     if (out_pruned_edit) *out_pruned_edit = false;
@@ -3670,6 +3720,10 @@ bool rewrite_qwen_te_fused_param(
         const int idx_hadd = find_by_name("edit_hidden_add");
         if (idx_img_in >= 0 && idx_mask_in >= 0 && idx_mask_sp >= 0
             && idx_tmask >= 0 && idx_htext >= 0 && idx_himg >= 0 && idx_hadd >= 0
+            && nodes[idx_img_in].type == "Input" && nodes[idx_mask_in].type == "Input"
+            && nodes[idx_mask_sp].type == "Split"
+            && nodes[idx_tmask].type == "BinaryOp" && nodes[idx_htext].type == "BinaryOp"
+            && nodes[idx_himg].type == "BinaryOp" && nodes[idx_hadd].type == "BinaryOp"
             && nodes[idx_htext].bottom_count == 2 && nodes[idx_hadd].top_count == 1)
         {
             const std::string text_hidden = nodes[idx_htext].bottoms[0];
@@ -3689,7 +3743,9 @@ bool rewrite_qwen_te_fused_param(
             {
                 const int di = find_by_name(deep_in_names[d]);
                 const int da = find_by_name(deep_add_names[d]);
-                if (di >= 0 && da >= 0 && nodes[da].type == "BinaryOp"
+                if (di >= 0 && da >= 0
+                    && nodes[di].type == "Input" && nodes[di].top_count == 1
+                    && nodes[da].type == "BinaryOp"
                     && nodes[da].bottom_count == 2 && nodes[da].top_count == 1
                     && nodes[da].bottoms[1] == nodes[di].tops[0])
                 {
@@ -3709,7 +3765,7 @@ bool rewrite_qwen_te_fused_param(
     int fused_attn_unpack = 0;
     int fused_permute_rope = 0;
 
-    const bool enable_swiglu_gemm_fuse = qwen_swiglu_gemm_fuse_enabled();
+    const bool enable_swiglu_gemm_fuse = qwen_swiglu_gemm_fuse_enabled(vkdev, use_cooperative_matrix);
 
     if (!disable_op_fuse)
     {
@@ -3850,7 +3906,7 @@ bool rewrite_qwen_te_fused_param(
                 const std::string pm_bottom = pm.bottoms[0];
                 const std::string pm_top = pm.tops[0];
                 const int prod = find_producer(pm_bottom);
-                if (prod < 0 || nodes[prod].type != "RMSNorm")
+                if (prod < 0 || nodes[prod].type != "RMSNorm" || !has_attr(nodes[prod], "0=128"))
                     continue;
                 if (count_consumers(pm_top) != 1)
                     continue;
@@ -3936,7 +3992,8 @@ bool rewrite_qwen_te_fused_param(
     }
 
     if (pruned_edit_nodes == 0 && kv_layers == 0
-        && fused_swiglu == 0 && fused_prepv == 0 && fused_attn_unpack == 0 && fused_permute_rope == 0)
+        && fused_swiglu == 0 && fused_swiglu_gemm == 0
+        && fused_prepv == 0 && fused_attn_unpack == 0 && fused_permute_rope == 0)
     {
         fprintf(stderr, "[QwenTeFused] no changes (layers %zu unchanged)\n", nodes.size());
         return true;

@@ -179,6 +179,7 @@ private:
     std::unique_ptr<ncnn::VkBlobAllocator> decode_kvcache_vkallocator_;
     std::unique_ptr<ncnn::VkBlobAllocator> prefetch_blob_vkallocator_;
     std::unique_ptr<ncnn::VkStagingAllocator> prefetch_staging_vkallocator_;
+    std::unique_ptr<ncnn::VkBlobAllocator> teacache_vkallocator_;
     std::unique_ptr<ncnn::Pipeline> kv_quant_pipeline_;
     std::unique_ptr<ncnn::Pipeline> kv_dequant_pipeline_;
     std::unique_ptr<ncnn::Pipeline> kv_key_quant_pipeline_;
@@ -202,6 +203,8 @@ private:
     float teacache_thresh_ = 0.0f;
     int teacache_total_steps_ = 0;
     int teacache_step_idx_ = 0;
+    int teacache_prev_step_idx_ = -1;
+    int teacache_prev2_step_idx_ = -1;
     int teacache_skipped_ = 0;
     int teacache_consec_skipped_ = 0;
     float teacache_accum_l1_ = 0.0f;

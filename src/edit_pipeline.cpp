@@ -174,7 +174,9 @@ void pack_edit_condition_meta(
 uint32_t derive_edit_noise_seed(uint64_t seed, int batch_index, const ncnn::Mat& condition_latents)
 {
     uint64_t h = (seed + static_cast<uint64_t>(batch_index)) ^ 0x9E3779B97F4A7C15ULL;
-    if (!condition_latents.empty() && condition_latents.dims == 2 && condition_latents.w > 0 && condition_latents.h > 0)
+    if (!condition_latents.empty() && condition_latents.dims == 2
+        && condition_latents.w > 0 && condition_latents.h > 0
+        && condition_latents.elempack == 1 && condition_latents.elembits() == 32)
     {
         const int rows = condition_latents.h;
         const int cols = condition_latents.w;
@@ -183,13 +185,13 @@ uint32_t derive_edit_noise_seed(uint64_t seed, int batch_index, const ncnn::Mat&
         uint64_t fp = 0xCBF29CE484222325ULL;
         for (int bi = 0; bi < buckets; bi++)
         {
-            const int r0 = (bi * rows) / buckets;
-            const int r1 = std::max(r0 + 1, ((bi + 1) * rows) / buckets);
+            const int r0 = static_cast<int>((static_cast<int64_t>(bi) * rows) / buckets);
+            const int r1 = std::max(r0 + 1, static_cast<int>((static_cast<int64_t>(bi + 1) * rows) / buckets));
             uint32_t bits = 0;
             for (int cg = 0; cg < ch_groups; cg++)
             {
-                const int c0 = (cg * cols) / ch_groups;
-                const int c1 = std::max(c0 + 1, ((cg + 1) * cols) / ch_groups);
+                const int c0 = static_cast<int>((static_cast<int64_t>(cg) * cols) / ch_groups);
+                const int c1 = std::max(c0 + 1, static_cast<int>((static_cast<int64_t>(cg + 1) * cols) / ch_groups));
                 double acc = 0.0;
                 for (int r = r0; r < r1; r++)
                 {

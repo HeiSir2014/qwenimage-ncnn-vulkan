@@ -20,7 +20,12 @@ bool qwen_sage_attention_available(const ncnn::VulkanDevice* vkdev, const ncnn::
 // (Reshape+Permute), QwenAttnUnpack (Permute+Reshape) and QwenPermuteRope
 // (Permute+RotaryEmbed), and upgrade SDPA to QwenSageAttention without altering
 // any weight-bearing layers (QuantGemm / RMSNorm) or .bin weight order.
-bool rewrite_qwen_dit_fused_param(std::string& param, bool enable_adaln_swiglu, bool enable_sage);
+bool rewrite_qwen_dit_fused_param(
+    std::string& param,
+    bool enable_adaln_swiglu,
+    bool enable_sage,
+    const ncnn::VulkanDevice* vkdev = nullptr,
+    bool use_cooperative_matrix = false);
 
 // Rewrites text_encoder.ncnn.param in-memory to:
 // 1. Optionally prune unused multimodal edit_* zero-input branches for pure T2I
@@ -33,6 +38,8 @@ bool rewrite_qwen_te_fused_param(
     bool prune_edit_inputs = false,
     bool enable_layout_fuse = true,
     int* out_kvcache_layers = nullptr,
-    bool* out_pruned_edit = nullptr);
+    bool* out_pruned_edit = nullptr,
+    const ncnn::VulkanDevice* vkdev = nullptr,
+    bool use_cooperative_matrix = false);
 
 } // namespace qwenimage

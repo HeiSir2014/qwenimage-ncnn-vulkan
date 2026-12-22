@@ -73,6 +73,7 @@ struct QwenModelSet
 private:
     std::string cached_text_bin_;
     bool cached_text_edit_mode_ = false;
+    bool cached_text_host_fallback_ = false;
     int text_encoder_kvcache_layers_ = 0;
     bool text_encoder_pruned_edit_ = false;
     std::string cached_transformer_key_;
