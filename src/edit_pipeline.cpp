@@ -163,6 +163,54 @@ void pack_edit_condition_meta(
         push_i32(s.width);
     }
 }
+
+// Domain-separate Edit initial noise from T2I and prior Edit passes.
+// In Rectified Flow, starting an Edit pass at the same resolution with the exact same
+// Gaussian noise x_1 that originally generated the reference image x_0 locks the velocity
+// field onto the original (x_1 -> x_0) trajectory, deep-frying x_0 and ignoring the edit
+// prompt. Mixing a fixed Edit domain constant with a coarse spatial-channel sign fingerprint
+// of condition_latents keeps Edit 100% deterministic for a given (reference, seed, batch_idx)
+// while guaranteeing independent initial noise across both T2I->Edit and chained Edit->Edit.
+uint32_t derive_edit_noise_seed(uint64_t seed, int batch_index, const ncnn::Mat& condition_latents)
+{
+    uint64_t h = (seed + static_cast<uint64_t>(batch_index)) ^ 0x9E3779B97F4A7C15ULL;
+    if (!condition_latents.empty() && condition_latents.dims == 2 && condition_latents.w > 0 && condition_latents.h > 0)
+    {
+        const int rows = condition_latents.h;
+        const int cols = condition_latents.w;
+        const int buckets = std::min(16, rows);
+        const int ch_groups = std::min(16, cols);
+        uint64_t fp = 0xCBF29CE484222325ULL;
+        for (int bi = 0; bi < buckets; bi++)
+        {
+            const int r0 = (bi * rows) / buckets;
+            const int r1 = std::max(r0 + 1, ((bi + 1) * rows) / buckets);
+            uint32_t bits = 0;
+            for (int cg = 0; cg < ch_groups; cg++)
+            {
+                const int c0 = (cg * cols) / ch_groups;
+                const int c1 = std::max(c0 + 1, ((cg + 1) * cols) / ch_groups);
+                double acc = 0.0;
+                for (int r = r0; r < r1; r++)
+                {
+                    const float* row = condition_latents.row(r);
+                    for (int c = c0; c < c1; c++)
+                        acc += static_cast<double>(row[c]);
+                }
+                if (acc >= 0.0)
+                    bits |= (1u << cg);
+            }
+            fp ^= static_cast<uint64_t>(bits);
+            fp *= 0x100000001B3ULL;
+        }
+        fp ^= static_cast<uint64_t>(rows) * 0xBF58476D1CE4E5B9ULL;
+        h ^= fp;
+    }
+    h = (h ^ (h >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    h = (h ^ (h >> 27)) * 0x94D049BB133111EBULL;
+    h = h ^ (h >> 31);
+    return static_cast<uint32_t>(h ^ (h >> 32));
+}
 }
 
 bool QwenImageEditPipeline::load(const std::string& model_dir, RuntimeConfig config, std::string* error)
@@ -1093,7 +1141,7 @@ bool QwenImageEditPipeline::generate(const EditRequest& request, EditTimings* ti
                 transformer_ok = false;
                 break;
             }
-            std::mt19937 gen(static_cast<unsigned int>(request.seed + (uint64_t)b));
+            std::mt19937 gen(derive_edit_noise_seed(request.seed, b, condition_latents));
             std::normal_distribution<float> dist(0.f, 1.f);
             float* values = target_latents;
             for (size_t i = 0; i < (size_t)target_tokens * kLatent; i++)
