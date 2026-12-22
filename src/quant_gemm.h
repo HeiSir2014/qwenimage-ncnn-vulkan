@@ -16,20 +16,23 @@ public:
 
     int load_param(const ncnn::ParamDict& pd) override;
     int load_model(const ncnn::ModelBin& mb) override;
-    int forward(const ncnn::Mat& bottom_blob, ncnn::Mat& top_blob, const ncnn::Option& opt) const override;
+    int forward(const std::vector<ncnn::Mat>& bottom_blobs, std::vector<ncnn::Mat>& top_blobs, const ncnn::Option& opt) const override;
 
 #if NCNN_VULKAN
     int create_pipeline(const ncnn::Option& opt) override;
     int destroy_pipeline(const ncnn::Option& opt) override;
     int upload_model(ncnn::VkTransfer& cmd, const ncnn::Option& opt) override;
-    int forward(const ncnn::VkMat& bottom_blob, ncnn::VkMat& top_blob, ncnn::VkCompute& cmd, const ncnn::Option& opt) const override;
+    int forward(const std::vector<ncnn::VkMat>& bottom_blobs, std::vector<ncnn::VkMat>& top_blobs, ncnn::VkCompute& cmd, const ncnn::Option& opt) const override;
 #endif
 
 private:
+    int forward_cpu_single(const ncnn::Mat& bottom_blob, ncnn::Mat& top_blob, const ncnn::Option& opt) const;
+
     int qtype_;
     int N_;
     int K_;
     int group_size_;
+    int fuse_swiglu_;
 
     ncnn::Mat qdata_;
     ncnn::Mat scales_;

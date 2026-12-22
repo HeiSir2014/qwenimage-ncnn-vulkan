@@ -73,6 +73,8 @@ struct RuntimeConfig
     float transformer_lora_scale = 1.f;
 
     bool keep_resident = false;
+    // Dynamic resident reserve for DiT + VAE computed from actual model file sizes (0 = legacy 8 GiB fallback).
+    uint64_t resident_dit_vae_reserve_bytes = 0;
     bool verbose = false;
     bool profile = false;
 };

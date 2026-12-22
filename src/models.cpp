@@ -417,12 +417,139 @@ QwenModelSet::~QwenModelSet()
     unload_all();
 }
 
+uint64_t compute_dynamic_dit_vae_reserve(const ModelPaths& paths)
+{
+    constexpr uint64_t mib = 1024ULL * 1024ULL;
+    uint64_t dit_bytes = 0;
+    uint64_t vae_bytes = 0;
+    std::error_code ec;
+    const std::string dit_bins[3] = {
+        paths.transformer_input.bin,
+        paths.transformer_blocks.bin,
+        paths.transformer_output.bin,
+    };
+    for (const auto& p : dit_bins)
+    {
+        if (p.empty()) continue;
+        const auto sz = std::filesystem::file_size(p, ec);
+        if (!ec) dit_bytes += static_cast<uint64_t>(sz);
+    }
+    if (!paths.vae_decoder.bin.empty())
+    {
+        const auto sz = std::filesystem::file_size(paths.vae_decoder.bin, ec);
+        if (!ec) vae_bytes = static_cast<uint64_t>(sz);
+    }
+    if (dit_bytes == 0)
+        return 8192ULL * mib;
+#ifdef _WIN32
+    // Preserve extra WDDM DWM headroom on Windows discrete GPUs.
+    const uint64_t margin = 1792ULL * mib;
+#else
+    // Linear VAE FlashAttention workspace eliminates the 1-3.5 GiB quadratic spike.
+    const uint64_t margin = 1280ULL * mib;
+#endif
+    const uint64_t total = dit_bytes + vae_bytes + margin;
+    const uint64_t min_reserve = 5632ULL * mib;
+    const uint64_t max_reserve = 8192ULL * mib;
+    return std::max(min_reserve, std::min(max_reserve, total));
+}
+
+bool load_text_encoder_net(
+    ncnn::Net& net,
+    const ModelFiles& files,
+    const RuntimeConfig& config,
+    bool edit_mode,
+    int& kvcache_layers_out,
+    bool& pruned_edit_out)
+{
+    kvcache_layers_out = 0;
+    pruned_edit_out = false;
+    net.opt = make_ncnn_option(config, ModelStage::TextEncoder);
+#if NCNN_VULKAN
+    if (config.use_vulkan_compute)
+    {
+        if (ncnn::get_gpu_count() == 0)
+            return false;
+        int device = config.vulkan_device_index;
+        if (device < 0 || device >= ncnn::get_gpu_count())
+            device = ncnn::get_default_gpu_index();
+        const ncnn::VulkanDevice* vkdev = ncnn::get_gpu_device(device);
+        if (!vkdev)
+            return false;
+        std::error_code error;
+        const uint64_t weights = std::filesystem::file_size(files.bin, error);
+        if (error)
+            return false;
+        const uint64_t mib = 1024ULL * 1024ULL;
+        const uint64_t reserve = 384ULL * mib;
+        const uint64_t dynamic_reserve = config.resident_dit_vae_reserve_bytes > 0
+            ? config.resident_dit_vae_reserve_bytes
+            : (8192ULL * mib);
+        const uint64_t resident_vram_reserve =
+            (config.keep_resident && has_separate_host_heap(vkdev)) ? dynamic_reserve : reserve;
+        const uint64_t budget = get_gpu_memory_budget(config, vkdev);
+        if (config.low_vram < 0 && (weights > budget || resident_vram_reserve > budget - weights))
+            net.opt.use_weights_in_host_memory = true;
+        const uint64_t resident_weights = net.opt.use_weights_in_host_memory && has_separate_host_heap(vkdev) ? 0 : weights;
+        if (resident_weights > budget || reserve > budget - resident_weights)
+        {
+            fprintf(stderr, "insufficient Vulkan memory to load %s (budget=%llu MB)\n", files.bin.c_str(), (unsigned long long)(budget / mib));
+            return false;
+        }
+    }
+#endif
+    register_quant_gemm_layer(net);
+    register_qwen_ops(net);
+    net.opt.lightmode = true;
+
+    std::ifstream pfile(files.param);
+    if (!pfile)
+    {
+        fprintf(stderr, "failed to read text encoder param %s\n", files.param.c_str());
+        return false;
+    }
+    std::ostringstream pbuf;
+    pbuf << pfile.rdbuf();
+    std::string param = pbuf.str();
+
+    // Benchmark-verified policy:
+    // - Edit mode (long sequences T=400..2000): enable full layout fusion, keep edit inputs intact.
+    // - Pure T2I mode (short sequences): prune zero edit_* branches, enable 36-layer System Prompt
+    //   Prefix KV Cache, and default layout_fuse off on short T2I unless QWEN_TE_LAYOUT_FUSE=1.
+    bool enable_layout_fuse = edit_mode;
+    if (const char* force_layout = std::getenv("QWEN_TE_LAYOUT_FUSE"))
+    {
+        if (force_layout[0] != '\0' && std::strcmp(force_layout, "0") != 0)
+            enable_layout_fuse = true;
+    }
+    const bool enable_kvcache = !edit_mode;
+    const bool prune_edit_inputs = !edit_mode;
+    if (!rewrite_qwen_te_fused_param(param, enable_kvcache, prune_edit_inputs, enable_layout_fuse,
+                                     &kvcache_layers_out, &pruned_edit_out))
+    {
+        fprintf(stderr, "failed to rewrite text encoder param %s\n", files.param.c_str());
+        return false;
+    }
+    if (net.load_param_mem(param.c_str()) != 0)
+    {
+        fprintf(stderr, "failed to load fused text encoder param %s\n", files.param.c_str());
+        return false;
+    }
+    if (net.load_model(files.bin.c_str()) != 0)
+    {
+        fprintf(stderr, "failed to load ncnn model %s\n", files.bin.c_str());
+        return false;
+    }
+    return true;
+}
+
 bool QwenModelSet::load_text_encoder(const ModelPaths& paths, const RuntimeConfig& config, bool edit_mode)
 {
     const ModelFiles& text_files = edit_mode
         && valid_file_pair(paths.text_encoder_edit)
         ? paths.text_encoder_edit : paths.text_encoder;
     if (config.keep_resident && text_encoder && cached_text_bin_ == text_files.bin
+        && cached_text_edit_mode_ == edit_mode
         && (!edit_mode || !text_encoder->opt.use_weights_in_host_memory))
         return true;
 
@@ -434,6 +561,8 @@ bool QwenModelSet::load_text_encoder(const ModelPaths& paths, const RuntimeConfi
     RuntimeConfig load_cfg = config;
     if (edit_mode)
         load_cfg.keep_resident = false;
+    if (load_cfg.resident_dit_vae_reserve_bytes == 0)
+        load_cfg.resident_dit_vae_reserve_bytes = compute_dynamic_dit_vae_reserve(paths);
 #if NCNN_VULKAN
     std::error_code fsec;
     const uint64_t te_bytes = static_cast<uint64_t>(std::filesystem::file_size(text_files.bin, fsec));
@@ -463,7 +592,9 @@ bool QwenModelSet::load_text_encoder(const ModelPaths& paths, const RuntimeConfi
     }
 #endif
     text_encoder.reset(new ncnn::Net());
-    if (!load_net(*text_encoder, text_files, load_cfg, ModelStage::TextEncoder))
+    int kvc_layers = 0;
+    bool pruned_edit = false;
+    if (!load_text_encoder_net(*text_encoder, text_files, load_cfg, edit_mode, kvc_layers, pruned_edit))
     {
         unload_text_encoder();
 #if NCNN_VULKAN
@@ -483,7 +614,7 @@ bool QwenModelSet::load_text_encoder(const ModelPaths& paths, const RuntimeConfi
             log_message(LogLevel::Warn, "model",
                         "text_encoder VRAM load failed; retrying with host-backed weights");
             text_encoder.reset(new ncnn::Net());
-            if (!load_net(*text_encoder, text_files, host_cfg, ModelStage::TextEncoder))
+            if (!load_text_encoder_net(*text_encoder, text_files, host_cfg, edit_mode, kvc_layers, pruned_edit))
             {
                 unload_text_encoder();
                 return false;
@@ -499,9 +630,13 @@ bool QwenModelSet::load_text_encoder(const ModelPaths& paths, const RuntimeConfi
     set_stage_vkallocators(*text_encoder, text_encoder_blob_vkallocator, text_encoder_staging_vkallocator);
 #endif
     cached_text_bin_ = text_files.bin;
+    cached_text_edit_mode_ = edit_mode;
+    text_encoder_kvcache_layers_ = kvc_layers;
+    text_encoder_pruned_edit_ = pruned_edit;
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    log_message(LogLevel::Info, "model", "load text_encoder ms=%.1f edit=%d weights=%s",
-                ms, edit_mode ? 1 : 0, text_encoder->opt.use_weights_in_host_memory ? "host" : "vram");
+    log_message(LogLevel::Info, "model", "load text_encoder ms=%.1f edit=%d weights=%s reserve=%lluMB",
+                ms, edit_mode ? 1 : 0, text_encoder->opt.use_weights_in_host_memory ? "host" : "vram",
+                static_cast<unsigned long long>(load_cfg.resident_dit_vae_reserve_bytes / (1024ULL * 1024)));
     return true;
 }
 
@@ -539,7 +674,10 @@ bool QwenModelSet::load_vision_encoder(const ModelPaths& paths, const RuntimeCon
     }
 #endif
     vision_encoder.reset(new ncnn::Net());
-    if (!load_net(*vision_encoder, paths.vision_encoder, config,
+    RuntimeConfig vis_cfg = config;
+    if (vis_cfg.resident_dit_vae_reserve_bytes == 0)
+        vis_cfg.resident_dit_vae_reserve_bytes = compute_dynamic_dit_vae_reserve(paths);
+    if (!load_net(*vision_encoder, paths.vision_encoder, vis_cfg,
                   ModelStage::VisionEncoder))
     {
         unload_vision_encoder();
@@ -645,6 +783,7 @@ bool QwenModelSet::load_transformer(const ModelPaths& paths, const RuntimeConfig
         transformer_controlnet->opt = make_ncnn_option(transformer_config, ModelStage::Transformer);
         transformer_controlnet->opt.lightmode = true;
         register_quant_gemm_layer(*transformer_controlnet);
+        register_qwen_ops(*transformer_controlnet);
         std::string controlnet_bin = controlnet_path;
         const std::string suffix = ".param";
         if (controlnet_bin.size() < suffix.size()
@@ -661,6 +800,12 @@ bool QwenModelSet::load_transformer(const ModelPaths& paths, const RuntimeConfig
         if (!make_sdpa_kvcache_param(controlnet_path, 'c', 16, control_param))
         {
             fprintf(stderr, "failed to prepare ControlNet KV-cache param %s\n", controlnet_path.c_str());
+            unload_transformer();
+            return false;
+        }
+        if (!rewrite_qwen_dit_fused_param(control_param, true, qwen_sage_attention_enabled()))
+        {
+            fprintf(stderr, "failed to rewrite fused ControlNet param %s\n", controlnet_path.c_str());
             unload_transformer();
             return false;
         }
@@ -744,6 +889,9 @@ void QwenModelSet::unload_text_encoder()
 {
     text_encoder.reset();
     cached_text_bin_.clear();
+    cached_text_edit_mode_ = false;
+    text_encoder_kvcache_layers_ = 0;
+    text_encoder_pruned_edit_ = false;
 #if NCNN_VULKAN
     text_encoder_blob_vkallocator.reset();
     text_encoder_staging_vkallocator.reset();

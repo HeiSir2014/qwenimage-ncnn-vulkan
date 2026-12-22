@@ -66,9 +66,15 @@ struct QwenModelSet
     void clear_transformer_workspace() const;
     void unload_all();
     bool has_loaded_models() const;
+    int text_encoder_kvcache_layers() const { return text_encoder_kvcache_layers_; }
+    bool text_encoder_pruned_edit() const { return text_encoder_pruned_edit_; }
+    const std::string& cached_text_bin() const { return cached_text_bin_; }
 
 private:
     std::string cached_text_bin_;
+    bool cached_text_edit_mode_ = false;
+    int text_encoder_kvcache_layers_ = 0;
+    bool text_encoder_pruned_edit_ = false;
     std::string cached_transformer_key_;
 
 #if NCNN_VULKAN

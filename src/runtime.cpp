@@ -5,6 +5,7 @@
 #include "dupup3d.h"
 #include "avgdown3d.h"
 #include "quant_gemm.h"
+#include "qwen_ops.h"
 #include "vae_ops.h"
 
 #include <algorithm>
@@ -402,14 +403,17 @@ bool load_net(ncnn::Net& net, const ModelFiles& files, const RuntimeConfig& conf
             return false;
         const uint64_t mib = 1024 * 1024;
         const uint64_t reserve = 384 * mib;
-        // When keep_resident is enabled on discrete GPUs (separate host heap), reserve 8 GiB
-        // of device VRAM for DiT Transformer + VAE Decoder so <=12GB GPUs automatically keep
-        // TextEncoder/VisionEncoder resident in System RAM (0 MB VRAM, zero disk reload, zero
-        // WDDM PCIe eviction during denoising), while >=16GB GPUs keep everything in VRAM.
+        // When keep_resident is enabled on discrete GPUs (separate host heap), reserve space
+        // for DiT Transformer + VAE Decoder based on actual quantized model sizes (falling back
+        // to 8 GiB when unspecified) so 16GB GPUs keep Q4_SQ TE+DiT+VAE resident together while
+        // <=12GB GPUs cleanly place TextEncoder/VisionEncoder in System RAM without WDDM spikes.
+        const uint64_t dynamic_reserve = config.resident_dit_vae_reserve_bytes > 0
+            ? config.resident_dit_vae_reserve_bytes
+            : (8192ULL * mib);
         const uint64_t resident_vram_reserve =
             (config.keep_resident && has_separate_host_heap(vkdev)
              && (stage == ModelStage::TextEncoder || stage == ModelStage::VisionEncoder))
-                ? (8192ULL * mib)
+                ? dynamic_reserve
                 : reserve;
         const uint64_t budget = get_gpu_memory_budget(config, vkdev);
         if (config.low_vram < 0 && (weights > budget || resident_vram_reserve > budget - weights))
@@ -428,15 +432,18 @@ bool load_net(ncnn::Net& net, const ModelFiles& files, const RuntimeConfig& conf
     if (stage == ModelStage::VaeEncoder)
         register_avgdown3d_layer(net);
     const bool is_vae = (stage == ModelStage::VaeDecoder || stage == ModelStage::VaeEncoder);
+    const bool is_te = (stage == ModelStage::TextEncoder);
     if (is_vae)
         register_vae_ops(net);
+    if (is_te)
+        register_qwen_ops(net);
     if (lora && register_transformer_lora(net, lora, part) != 0)
     {
         fprintf(stderr, "failed to register transformer LoRA layers for %s\n", files.param.c_str());
         return false;
     }
     net.opt.lightmode = true;
-    if (is_vae)
+    if (is_vae || is_te)
     {
         std::ifstream pfile(files.param);
         if (!pfile)
@@ -447,9 +454,10 @@ bool load_net(ncnn::Net& net, const ModelFiles& files, const RuntimeConfig& conf
         std::ostringstream pbuf;
         pbuf << pfile.rdbuf();
         std::string param = pbuf.str();
-        if (!rewrite_qwen_vae_fused_param(param) || net.load_param_mem(param.c_str()) != 0)
+        const bool ok = is_vae ? rewrite_qwen_vae_fused_param(param) : rewrite_qwen_te_fused_param(param);
+        if (!ok || net.load_param_mem(param.c_str()) != 0)
         {
-            fprintf(stderr, "failed to load fused vae param %s\n", files.param.c_str());
+            fprintf(stderr, "failed to load fused %s param %s\n", is_vae ? "vae" : "text_encoder", files.param.c_str());
             return false;
         }
     }

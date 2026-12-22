@@ -1247,6 +1247,19 @@ layout (binding = 1) writeonly buffer act_i8 { uint act_i8_data[]; };
 layout (binding = 2) writeonly buffer act_scale { float act_scale_data[]; };
 #ifdef QUANT_ACT_SMOOTH
 layout (binding = 3) readonly buffer smooth_inv_s { float smooth_inv_s_data[]; };
+#ifdef QUANT_ACT_SWIGLU
+#ifdef QUANT_GEMM_PACK4
+layout (binding = 4) readonly buffer up_blob { sfpvec4 up_blob_data[]; };
+#else
+layout (binding = 4) readonly buffer up_blob { sfp up_blob_data[]; };
+#endif
+#endif
+#elif defined(QUANT_ACT_SWIGLU)
+#ifdef QUANT_GEMM_PACK4
+layout (binding = 3) readonly buffer up_blob { sfpvec4 up_blob_data[]; };
+#else
+layout (binding = 3) readonly buffer up_blob { sfp up_blob_data[]; };
+#endif
 #endif
 
 layout (push_constant) uniform parameter
@@ -1278,6 +1291,10 @@ void main()
     for (int k = tid; k < p.K; k += 128)
     {
         vec4 v = vec4(buffer_ld4(bottom_blob_data, row_base + k));
+#ifdef QUANT_ACT_SWIGLU
+        vec4 u = vec4(buffer_ld4(up_blob_data, row_base + k));
+        v = (v / (vec4(1.0) + exp(-v))) * u;
+#endif
 #ifdef QUANT_ACT_SMOOTH
         v *= smooth_inv_s_data[k];
 #endif
@@ -1309,10 +1326,20 @@ void main()
     for (int u = tid; u < k_u32; u += 128)
     {
         const int k0 = u << 2;
-        vec4 v0 = vec4(buffer_ld4(bottom_blob_data, row_base + k0 + 0)) * inv_scale;
-        vec4 v1 = vec4(buffer_ld4(bottom_blob_data, row_base + k0 + 1)) * inv_scale;
-        vec4 v2 = vec4(buffer_ld4(bottom_blob_data, row_base + k0 + 2)) * inv_scale;
-        vec4 v3 = vec4(buffer_ld4(bottom_blob_data, row_base + k0 + 3)) * inv_scale;
+        vec4 v0 = vec4(buffer_ld4(bottom_blob_data, row_base + k0 + 0));
+        vec4 v1 = vec4(buffer_ld4(bottom_blob_data, row_base + k0 + 1));
+        vec4 v2 = vec4(buffer_ld4(bottom_blob_data, row_base + k0 + 2));
+        vec4 v3 = vec4(buffer_ld4(bottom_blob_data, row_base + k0 + 3));
+#ifdef QUANT_ACT_SWIGLU
+        v0 = (v0 / (vec4(1.0) + exp(-v0))) * vec4(buffer_ld4(up_blob_data, row_base + k0 + 0));
+        v1 = (v1 / (vec4(1.0) + exp(-v1))) * vec4(buffer_ld4(up_blob_data, row_base + k0 + 1));
+        v2 = (v2 / (vec4(1.0) + exp(-v2))) * vec4(buffer_ld4(up_blob_data, row_base + k0 + 2));
+        v3 = (v3 / (vec4(1.0) + exp(-v3))) * vec4(buffer_ld4(up_blob_data, row_base + k0 + 3));
+#endif
+        v0 *= inv_scale;
+        v1 *= inv_scale;
+        v2 *= inv_scale;
+        v3 *= inv_scale;
 #ifdef QUANT_ACT_SMOOTH
         v0 *= smooth_inv_s_data[k0 + 0];
         v1 *= smooth_inv_s_data[k0 + 1];
@@ -1340,6 +1367,10 @@ void main()
     for (int k = tid; k < p.K; k += 128)
     {
         float v = float(buffer_ld1(bottom_blob_data, row_base + k));
+#ifdef QUANT_ACT_SWIGLU
+        float u = float(buffer_ld1(up_blob_data, row_base + k));
+        v = (v / (1.0 + exp(-v))) * u;
+#endif
 #ifdef QUANT_ACT_SMOOTH
         v *= smooth_inv_s_data[k];
 #endif
@@ -1360,10 +1391,20 @@ void main()
     for (int u = tid; u < k_u32; u += 128)
     {
         const int k0 = u << 2;
-        float v0 = float(buffer_ld1(bottom_blob_data, row_base + k0 + 0)) * inv_scale;
-        float v1 = float(buffer_ld1(bottom_blob_data, row_base + k0 + 1)) * inv_scale;
-        float v2 = float(buffer_ld1(bottom_blob_data, row_base + k0 + 2)) * inv_scale;
-        float v3 = float(buffer_ld1(bottom_blob_data, row_base + k0 + 3)) * inv_scale;
+        float v0 = float(buffer_ld1(bottom_blob_data, row_base + k0 + 0));
+        float v1 = float(buffer_ld1(bottom_blob_data, row_base + k0 + 1));
+        float v2 = float(buffer_ld1(bottom_blob_data, row_base + k0 + 2));
+        float v3 = float(buffer_ld1(bottom_blob_data, row_base + k0 + 3));
+#ifdef QUANT_ACT_SWIGLU
+        v0 = (v0 / (1.0 + exp(-v0))) * float(buffer_ld1(up_blob_data, row_base + k0 + 0));
+        v1 = (v1 / (1.0 + exp(-v1))) * float(buffer_ld1(up_blob_data, row_base + k0 + 1));
+        v2 = (v2 / (1.0 + exp(-v2))) * float(buffer_ld1(up_blob_data, row_base + k0 + 2));
+        v3 = (v3 / (1.0 + exp(-v3))) * float(buffer_ld1(up_blob_data, row_base + k0 + 3));
+#endif
+        v0 *= inv_scale;
+        v1 *= inv_scale;
+        v2 *= inv_scale;
+        v3 *= inv_scale;
 #ifdef QUANT_ACT_SMOOTH
         v0 *= smooth_inv_s_data[k0 + 0];
         v1 *= smooth_inv_s_data[k0 + 1];
@@ -1872,6 +1913,13 @@ layout(binding = 2) readonly buffer qdata_blob { uvec4 qdata_data[]; };
 layout(binding = 3) readonly buffer scales_blob { float scales_data[]; };
 layout(binding = 4) readonly buffer sub_scales_blob { uint sub_scales_data[]; };
 layout(binding = 5) readonly buffer smooth_blob { float smooth_data[]; };
+#ifdef QUANT_GEMM_SWIGLU
+#ifdef QUANT_GEMM_PACK4
+layout(binding = 6) readonly buffer up_blob { sfpvec4 up_blob_data[]; };
+#else
+layout(binding = 6) readonly buffer up_blob { sfp up_blob_data[]; };
+#endif
+#endif
 
 layout(push_constant) uniform parameter
 {
@@ -1937,10 +1985,25 @@ void main()
             {
                 const int k0 = k_base + kl;
                 const int row_base = gmb * p.K + k0;
+#ifdef QUANT_GEMM_SWIGLU
+                vec4 v0 = vec4(buffer_ld4(bottom_blob_data, row_base + 0));
+                vec4 v1 = vec4(buffer_ld4(bottom_blob_data, row_base + 1));
+                vec4 v2 = vec4(buffer_ld4(bottom_blob_data, row_base + 2));
+                vec4 v3 = vec4(buffer_ld4(bottom_blob_data, row_base + 3));
+                v0 = (v0 / (vec4(1.0) + exp(-v0))) * vec4(buffer_ld4(up_blob_data, row_base + 0));
+                v1 = (v1 / (vec4(1.0) + exp(-v1))) * vec4(buffer_ld4(up_blob_data, row_base + 1));
+                v2 = (v2 / (vec4(1.0) + exp(-v2))) * vec4(buffer_ld4(up_blob_data, row_base + 2));
+                v3 = (v3 / (vec4(1.0) + exp(-v3))) * vec4(buffer_ld4(up_blob_data, row_base + 3));
+                A_tile[kl + 0][rb] = f16vec4(v0 * smooth_data[k0 + 0]);
+                A_tile[kl + 1][rb] = f16vec4(v1 * smooth_data[k0 + 1]);
+                A_tile[kl + 2][rb] = f16vec4(v2 * smooth_data[k0 + 2]);
+                A_tile[kl + 3][rb] = f16vec4(v3 * smooth_data[k0 + 3]);
+#else
                 A_tile[kl + 0][rb] = f16vec4(vec4(buffer_ld4(bottom_blob_data, row_base + 0)) * smooth_data[k0 + 0]);
                 A_tile[kl + 1][rb] = f16vec4(vec4(buffer_ld4(bottom_blob_data, row_base + 1)) * smooth_data[k0 + 1]);
                 A_tile[kl + 2][rb] = f16vec4(vec4(buffer_ld4(bottom_blob_data, row_base + 2)) * smooth_data[k0 + 2]);
                 A_tile[kl + 3][rb] = f16vec4(vec4(buffer_ld4(bottom_blob_data, row_base + 3)) * smooth_data[k0 + 3]);
+#endif
             }
             else
             {
@@ -1984,12 +2047,29 @@ void main()
             const int gm0 = block_m + (rb << 2);
             const int k = k_base + kl;
             const float sm = smooth_data[k];
+#ifdef QUANT_GEMM_SWIGLU
+            float g0 = (gm0 + 0 < p.M) ? float(buffer_ld1(bottom_blob_data, (gm0 + 0) * p.K + k)) : 0.0;
+            float g1 = (gm0 + 1 < p.M) ? float(buffer_ld1(bottom_blob_data, (gm0 + 1) * p.K + k)) : 0.0;
+            float g2 = (gm0 + 2 < p.M) ? float(buffer_ld1(bottom_blob_data, (gm0 + 2) * p.K + k)) : 0.0;
+            float g3 = (gm0 + 3 < p.M) ? float(buffer_ld1(bottom_blob_data, (gm0 + 3) * p.K + k)) : 0.0;
+            float u0 = (gm0 + 0 < p.M) ? float(buffer_ld1(up_blob_data, (gm0 + 0) * p.K + k)) : 0.0;
+            float u1 = (gm0 + 1 < p.M) ? float(buffer_ld1(up_blob_data, (gm0 + 1) * p.K + k)) : 0.0;
+            float u2 = (gm0 + 2 < p.M) ? float(buffer_ld1(up_blob_data, (gm0 + 2) * p.K + k)) : 0.0;
+            float u3 = (gm0 + 3 < p.M) ? float(buffer_ld1(up_blob_data, (gm0 + 3) * p.K + k)) : 0.0;
+            A_tile[kl][rb] = f16vec4(
+                (gm0 + 0 < p.M) ? (g0 / (1.0 + exp(-g0))) * u0 * sm : 0.0,
+                (gm0 + 1 < p.M) ? (g1 / (1.0 + exp(-g1))) * u1 * sm : 0.0,
+                (gm0 + 2 < p.M) ? (g2 / (1.0 + exp(-g2))) * u2 * sm : 0.0,
+                (gm0 + 3 < p.M) ? (g3 / (1.0 + exp(-g3))) * u3 * sm : 0.0
+            );
+#else
             A_tile[kl][rb] = f16vec4(
                 (gm0 + 0 < p.M) ? float(buffer_ld1(bottom_blob_data, (gm0 + 0) * p.K + k)) * sm : 0.0,
                 (gm0 + 1 < p.M) ? float(buffer_ld1(bottom_blob_data, (gm0 + 1) * p.K + k)) * sm : 0.0,
                 (gm0 + 2 < p.M) ? float(buffer_ld1(bottom_blob_data, (gm0 + 2) * p.K + k)) * sm : 0.0,
                 (gm0 + 3 < p.M) ? float(buffer_ld1(bottom_blob_data, (gm0 + 3) * p.K + k)) * sm : 0.0
             );
+#endif
         }
         if (tid < 128)
         {
@@ -2103,6 +2183,13 @@ layout(binding = 1) writeonly buffer top_blob { sfp top_blob_data[]; };
 layout(binding = 2) readonly buffer qdata_blob { uvec4 qdata_data[]; };
 layout(binding = 3) readonly buffer scales_blob { float scales_data[]; };
 layout(binding = 4) readonly buffer smooth_blob { float smooth_data[]; };
+#ifdef QUANT_GEMM_SWIGLU
+#ifdef QUANT_GEMM_PACK4
+layout(binding = 5) readonly buffer up_blob { sfpvec4 up_blob_data[]; };
+#else
+layout(binding = 5) readonly buffer up_blob { sfp up_blob_data[]; };
+#endif
+#endif
 
 layout(push_constant) uniform parameter
 {
@@ -2161,10 +2248,25 @@ void main()
             {
                 const int k0 = k_base + kl;
                 const int row_base = gmb * p.K + k0;
+#ifdef QUANT_GEMM_SWIGLU
+                vec4 v0 = vec4(buffer_ld4(bottom_blob_data, row_base + 0));
+                vec4 v1 = vec4(buffer_ld4(bottom_blob_data, row_base + 1));
+                vec4 v2 = vec4(buffer_ld4(bottom_blob_data, row_base + 2));
+                vec4 v3 = vec4(buffer_ld4(bottom_blob_data, row_base + 3));
+                v0 = (v0 / (vec4(1.0) + exp(-v0))) * vec4(buffer_ld4(up_blob_data, row_base + 0));
+                v1 = (v1 / (vec4(1.0) + exp(-v1))) * vec4(buffer_ld4(up_blob_data, row_base + 1));
+                v2 = (v2 / (vec4(1.0) + exp(-v2))) * vec4(buffer_ld4(up_blob_data, row_base + 2));
+                v3 = (v3 / (vec4(1.0) + exp(-v3))) * vec4(buffer_ld4(up_blob_data, row_base + 3));
+                A_tile[kl + 0][rb] = f16vec4(v0 * smooth_data[k0 + 0]);
+                A_tile[kl + 1][rb] = f16vec4(v1 * smooth_data[k0 + 1]);
+                A_tile[kl + 2][rb] = f16vec4(v2 * smooth_data[k0 + 2]);
+                A_tile[kl + 3][rb] = f16vec4(v3 * smooth_data[k0 + 3]);
+#else
                 A_tile[kl + 0][rb] = f16vec4(vec4(buffer_ld4(bottom_blob_data, row_base + 0)) * smooth_data[k0 + 0]);
                 A_tile[kl + 1][rb] = f16vec4(vec4(buffer_ld4(bottom_blob_data, row_base + 1)) * smooth_data[k0 + 1]);
                 A_tile[kl + 2][rb] = f16vec4(vec4(buffer_ld4(bottom_blob_data, row_base + 2)) * smooth_data[k0 + 2]);
                 A_tile[kl + 3][rb] = f16vec4(vec4(buffer_ld4(bottom_blob_data, row_base + 3)) * smooth_data[k0 + 3]);
+#endif
             }
             else
             {
@@ -2208,12 +2310,29 @@ void main()
             const int gm0 = block_m + (rb << 2);
             const int k = k_base + kl;
             const float sm = smooth_data[k];
+#ifdef QUANT_GEMM_SWIGLU
+            float g0 = (gm0 + 0 < p.M) ? float(buffer_ld1(bottom_blob_data, (gm0 + 0) * p.K + k)) : 0.0;
+            float g1 = (gm0 + 1 < p.M) ? float(buffer_ld1(bottom_blob_data, (gm0 + 1) * p.K + k)) : 0.0;
+            float g2 = (gm0 + 2 < p.M) ? float(buffer_ld1(bottom_blob_data, (gm0 + 2) * p.K + k)) : 0.0;
+            float g3 = (gm0 + 3 < p.M) ? float(buffer_ld1(bottom_blob_data, (gm0 + 3) * p.K + k)) : 0.0;
+            float u0 = (gm0 + 0 < p.M) ? float(buffer_ld1(up_blob_data, (gm0 + 0) * p.K + k)) : 0.0;
+            float u1 = (gm0 + 1 < p.M) ? float(buffer_ld1(up_blob_data, (gm0 + 1) * p.K + k)) : 0.0;
+            float u2 = (gm0 + 2 < p.M) ? float(buffer_ld1(up_blob_data, (gm0 + 2) * p.K + k)) : 0.0;
+            float u3 = (gm0 + 3 < p.M) ? float(buffer_ld1(up_blob_data, (gm0 + 3) * p.K + k)) : 0.0;
+            A_tile[kl][rb] = f16vec4(
+                (gm0 + 0 < p.M) ? (g0 / (1.0 + exp(-g0))) * u0 * sm : 0.0,
+                (gm0 + 1 < p.M) ? (g1 / (1.0 + exp(-g1))) * u1 * sm : 0.0,
+                (gm0 + 2 < p.M) ? (g2 / (1.0 + exp(-g2))) * u2 * sm : 0.0,
+                (gm0 + 3 < p.M) ? (g3 / (1.0 + exp(-g3))) * u3 * sm : 0.0
+            );
+#else
             A_tile[kl][rb] = f16vec4(
                 (gm0 + 0 < p.M) ? float(buffer_ld1(bottom_blob_data, (gm0 + 0) * p.K + k)) * sm : 0.0,
                 (gm0 + 1 < p.M) ? float(buffer_ld1(bottom_blob_data, (gm0 + 1) * p.K + k)) * sm : 0.0,
                 (gm0 + 2 < p.M) ? float(buffer_ld1(bottom_blob_data, (gm0 + 2) * p.K + k)) * sm : 0.0,
                 (gm0 + 3 < p.M) ? float(buffer_ld1(bottom_blob_data, (gm0 + 3) * p.K + k)) * sm : 0.0
             );
+#endif
         }
         if (tid < 128)
         {
@@ -2421,6 +2540,52 @@ static void reset_act_quant_cache(ActQuantCache& e)
     e.pending_after = 0;
 }
 
+struct ActQuantCacheAudit
+{
+    std::atomic<uint64_t> hits{0};
+    std::atomic<uint64_t> misses{0};
+    std::atomic<uint64_t> smooth_mismatch{0};
+    bool enabled = false;
+    bool registered_atexit = false;
+};
+
+static ActQuantCacheAudit g_act_quant_audit;
+
+static void dump_act_quant_audit()
+{
+    const uint64_t h = g_act_quant_audit.hits.load(std::memory_order_relaxed);
+    const uint64_t m = g_act_quant_audit.misses.load(std::memory_order_relaxed);
+    const uint64_t sm = g_act_quant_audit.smooth_mismatch.load(std::memory_order_relaxed);
+    const uint64_t total = h + m;
+    if (total == 0)
+        return;
+    const double rate = 100.0 * static_cast<double>(h) / static_cast<double>(total);
+    fprintf(stderr, "[ActQuantCacheAudit] hits=%llu misses=%llu smooth_mismatch=%llu total=%llu hit_rate=%.2f%%\n",
+            static_cast<unsigned long long>(h),
+            static_cast<unsigned long long>(m),
+            static_cast<unsigned long long>(sm),
+            static_cast<unsigned long long>(total),
+            rate);
+}
+
+static bool act_quant_audit_enabled()
+{
+    static std::once_flag once;
+    std::call_once(once, []() {
+        const char* env = std::getenv("QWEN_AUDIT_ACT_CACHE");
+        if (env && env[0] != '\0' && std::strcmp(env, "0") != 0)
+        {
+            g_act_quant_audit.enabled = true;
+            if (!g_act_quant_audit.registered_atexit)
+            {
+                g_act_quant_audit.registered_atexit = true;
+                std::atexit(dump_act_quant_audit);
+            }
+        }
+    });
+    return g_act_quant_audit.enabled;
+}
+
 static void clear_act_quant_cache(const ncnn::VulkanDevice* only_vkdev = nullptr)
 {
     std::lock_guard<std::mutex> lock(g_act_quant_cache_mu);
@@ -2439,7 +2604,7 @@ static void clear_act_quant_cache(const ncnn::VulkanDevice* only_vkdev = nullptr
 } // namespace
 
 QuantGemm::QuantGemm()
-    : qtype_(0), N_(0), K_(0), group_size_(32)
+    : qtype_(0), N_(0), K_(0), group_size_(32), fuse_swiglu_(0)
 #if NCNN_VULKAN
     , pipeline_(nullptr), pipeline_pack4_(nullptr)
     , pipeline_quant_act_(nullptr), pipeline_quant_act_pack4_(nullptr)
@@ -2448,7 +2613,7 @@ QuantGemm::QuantGemm()
     , has_smooth_(false), smooth_is_identity_(true), smooth_hash_(1), calib_enabled_(false)
 #endif
 {
-    one_blob_only = true;
+    one_blob_only = false;
     support_inplace = false;
     support_packing = false;
     support_bf16_storage = true;
@@ -2466,13 +2631,16 @@ int QuantGemm::load_param(const ncnn::ParamDict& pd)
     N_ = pd.get(1, 0);
     K_ = pd.get(2, 0);
     group_size_ = pd.get(3, 32);
+    fuse_swiglu_ = pd.get(4, 0);
 
     if ((qtype_ != kQTypeQ8_0 && qtype_ != kQTypeQ4_1 && qtype_ != kQTypeQ2_1
          && qtype_ != kQTypeQ4_SQ && qtype_ != kQTypeQ8_SQ)
         || N_ <= 0 || K_ <= 0 || group_size_ != 32
-        || (N_ % 2) != 0 || (K_ % 32) != 0)
+        || (N_ % 2) != 0 || (K_ % 32) != 0
+        || (fuse_swiglu_ != 0 && fuse_swiglu_ != 1)
+        || (fuse_swiglu_ != 0 && qtype_ != kQTypeQ4_SQ && qtype_ != kQTypeQ8_SQ))
     {
-        fprintf(stderr, "QuantGemm invalid params: qtype=%d N=%d K=%d G=%d\n", qtype_, N_, K_, group_size_);
+        fprintf(stderr, "QuantGemm invalid params: qtype=%d N=%d K=%d G=%d swiglu=%d\n", qtype_, N_, K_, group_size_, fuse_swiglu_);
         return -1;
     }
     return 0;
@@ -2552,7 +2720,55 @@ inline uint16_t f32_to_bf16_bits(float v)
     return static_cast<uint16_t>((bits + rounding) >> 16);
 }
 
-int QuantGemm::forward(const ncnn::Mat& bottom_blob, ncnn::Mat& top_blob, const ncnn::Option& opt) const
+int QuantGemm::forward(const std::vector<ncnn::Mat>& bottom_blobs, std::vector<ncnn::Mat>& top_blobs, const ncnn::Option& opt) const
+{
+    const size_t expected_bottoms = fuse_swiglu_ ? 2u : 1u;
+    if (bottom_blobs.size() != expected_bottoms || top_blobs.size() != 1u)
+        return -1;
+    if (!fuse_swiglu_)
+        return forward_cpu_single(bottom_blobs[0], top_blobs[0], opt);
+
+    const ncnn::Mat& gate = bottom_blobs[0];
+    const ncnn::Mat& up = bottom_blobs[1];
+    if (gate.dims != 2 || up.dims != 2 || gate.w != K_ || up.w != K_ || gate.h != up.h
+        || gate.elempack != 1 || up.elempack != 1
+        || gate.elemsize != up.elemsize || (gate.elemsize != 4u && gate.elemsize != 2u))
+        return -1;
+
+    ncnn::Mat fused;
+    fused.create(K_, gate.h, gate.elemsize, 1, opt.workspace_allocator);
+    if (fused.empty())
+        return -100;
+
+    const bool is_bf16 = (gate.elemsize == 2u);
+    #pragma omp parallel for num_threads(opt.num_threads)
+    for (int m = 0; m < gate.h; m++)
+    {
+        if (is_bf16)
+        {
+            const uint16_t* gp = gate.row<const uint16_t>(m);
+            const uint16_t* up_p = up.row<const uint16_t>(m);
+            uint16_t* dst = fused.row<uint16_t>(m);
+            for (int k = 0; k < K_; k++)
+            {
+                const float g = bf16_bits_to_f32(gp[k]);
+                const float u = bf16_bits_to_f32(up_p[k]);
+                dst[k] = f32_to_bf16_bits((g / (1.0f + std::exp(-g))) * u);
+            }
+        }
+        else
+        {
+            const float* gp = gate.row(m);
+            const float* up_p = up.row(m);
+            float* dst = fused.row(m);
+            for (int k = 0; k < K_; k++)
+                dst[k] = (gp[k] / (1.0f + std::exp(-gp[k]))) * up_p[k];
+        }
+    }
+    return forward_cpu_single(fused, top_blobs[0], opt);
+}
+
+int QuantGemm::forward_cpu_single(const ncnn::Mat& bottom_blob, ncnn::Mat& top_blob, const ncnn::Option& opt) const
 {
     if (bottom_blob.dims != 2 || bottom_blob.w != K_ || bottom_blob.elempack != 1
         || (bottom_blob.elemsize != 4u && bottom_blob.elemsize != 2u))
@@ -2728,10 +2944,10 @@ int QuantGemm::create_pipeline(const ncnn::Option& opt)
                    && vkdev->info.max_shared_memory_size() >= kRequiredCoopMatSmem
                    && vkdev->info.subgroup_size() == 32;
 
-    auto build_shader = [&](const char* src, bool pack4, bool smooth, int lx, int ly, ncnn::Pipeline*& out_pipe) -> int {
-        char key_buf[128];
-        std::snprintf(key_buf, sizeof(key_buf), "%p|%p|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d",
-            (const void*)vkdev, (const void*)src, int(pack4), int(smooth),
+    auto build_shader = [&](const char* src, bool pack4, bool smooth, bool swiglu, int lx, int ly, ncnn::Pipeline*& out_pipe) -> int {
+        char key_buf[144];
+        std::snprintf(key_buf, sizeof(key_buf), "%p|%p|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d",
+            (const void*)vkdev, (const void*)src, int(pack4), int(smooth), int(swiglu),
             int(opt.use_bf16_storage), int(opt.use_bf16_packed),
             int(opt.use_fp16_storage), int(opt.use_fp16_packed), int(opt.use_fp16_arithmetic),
             int(opt.use_int8_storage), lx, ly);
@@ -2750,6 +2966,7 @@ int QuantGemm::create_pipeline(const ncnn::Option& opt)
         std::string defs;
         if (pack4) defs += "#define QUANT_GEMM_PACK4 1\n";
         if (smooth) defs += "#define QUANT_ACT_SMOOTH 1\n";
+        if (swiglu) defs += (src == k_quant_act_i8_shader) ? "#define QUANT_ACT_SWIGLU 1\n" : "#define QUANT_GEMM_SWIGLU 1\n";
         if (!defs.empty())
         {
             const auto pos = shader_src.find("#version 450\n");
@@ -2786,8 +3003,8 @@ int QuantGemm::create_pipeline(const ncnn::Option& opt)
 
     if (calib_enabled_)
     {
-        if (build_shader(k_calib_act_max_shader, false, false, 128, 1, pipeline_calib_) != 0
-            || (opt.use_packing_layout && build_shader(k_calib_act_max_shader, true, false, 128, 1, pipeline_calib_pack4_) != 0))
+        if (build_shader(k_calib_act_max_shader, false, false, false, 128, 1, pipeline_calib_) != 0
+            || (opt.use_packing_layout && build_shader(k_calib_act_max_shader, true, false, false, 128, 1, pipeline_calib_pack4_) != 0))
         {
             fprintf(stderr, "[QuantGemm] Failed to build calibration pipeline\n");
             calib_enabled_ = false;
@@ -2817,15 +3034,16 @@ int QuantGemm::create_pipeline(const ncnn::Option& opt)
         if (cm_M == 16 && cm_N == 16 && cm_K == 32)
         {
             const bool is_w4 = (qtype_ == kQTypeQ4_SQ);
+            const bool swiglu = (fuse_swiglu_ != 0);
             const char* gemm_src = is_w4 ? k_quant_gemm_w4a8_coopmat_shader : k_quant_gemm_w8a8_coopmat_shader;
-            int ret = build_shader(k_quant_act_i8_shader, false, quant_act_smooth, 128, 1, pipeline_quant_act_);
+            int ret = build_shader(k_quant_act_i8_shader, false, quant_act_smooth, swiglu, 128, 1, pipeline_quant_act_);
             if (ret == 0)
-                ret = build_shader(gemm_src, false, false, 128, 1, pipeline_);
+                ret = build_shader(gemm_src, false, false, false, 128, 1, pipeline_);
             if (ret == 0 && opt.use_packing_layout)
             {
-                ret = build_shader(k_quant_act_i8_shader, true, quant_act_smooth, 128, 1, pipeline_quant_act_pack4_);
+                ret = build_shader(k_quant_act_i8_shader, true, quant_act_smooth, swiglu, 128, 1, pipeline_quant_act_pack4_);
                 if (ret == 0)
-                    ret = build_shader(gemm_src, true, false, 128, 1, pipeline_pack4_);
+                    ret = build_shader(gemm_src, true, false, false, 128, 1, pipeline_pack4_);
             }
             if (ret == 0)
             {
@@ -2860,14 +3078,15 @@ int QuantGemm::create_pipeline(const ncnn::Option& opt)
         // SIMT GPU fallback for SmoothQuant formats on GPUs without INT8 16x16x32 CoopMat (e.g. Apple Silicon / MoltenVK)
         use_coopmat_ = false;
         const bool is_w4 = (qtype_ == kQTypeQ4_SQ);
+        const bool swiglu = (fuse_swiglu_ != 0);
         const char* simt_src = is_w4 ? k_quant_gemm_q4_sq_simt_shader : k_quant_gemm_q8_sq_simt_shader;
         int ret = -1;
         if (vkdev->info.support_fp16_arithmetic())
         {
-            ret = build_shader(simt_src, false, false, 16, 16, pipeline_);
+            ret = build_shader(simt_src, false, false, swiglu, 16, 16, pipeline_);
             if (ret == 0 && opt.use_packing_layout)
             {
-                ret = build_shader(simt_src, true, false, 16, 16, pipeline_pack4_);
+                ret = build_shader(simt_src, true, false, swiglu, 16, 16, pipeline_pack4_);
                 if (ret != 0)
                 {
                     pipeline_ = nullptr;
@@ -2911,12 +3130,12 @@ int QuantGemm::create_pipeline(const ncnn::Option& opt)
     auto try_build = [&](bool coop) -> int {
         const int lx = coop ? 128 : 16;
         const int ly = coop ? 1 : 16;
-        int ret = build_shader(pick_shader(coop), false, false, lx, ly, pipeline_);
+        int ret = build_shader(pick_shader(coop), false, false, false, lx, ly, pipeline_);
         if (ret != 0)
             return ret;
         if (opt.use_packing_layout)
         {
-            ret = build_shader(pick_shader(coop), true, false, lx, ly, pipeline_pack4_);
+            ret = build_shader(pick_shader(coop), true, false, false, lx, ly, pipeline_pack4_);
             if (ret != 0)
             {
                 pipeline_ = nullptr;
@@ -3126,12 +3345,27 @@ int QuantGemm::upload_model(ncnn::VkTransfer& cmd, const ncnn::Option& opt)
     return 0;
 }
 
-int QuantGemm::forward(const ncnn::VkMat& bottom_blob, ncnn::VkMat& top_blob, ncnn::VkCompute& cmd, const ncnn::Option& opt) const
+int QuantGemm::forward(const std::vector<ncnn::VkMat>& bottom_blobs, std::vector<ncnn::VkMat>& top_blobs, ncnn::VkCompute& cmd, const ncnn::Option& opt) const
 {
+    const size_t expected_bottoms = fuse_swiglu_ ? 2u : 1u;
+    if (bottom_blobs.size() != expected_bottoms || top_blobs.size() != 1u)
+        return -1;
+
+    const ncnn::VkMat& bottom_blob = bottom_blobs[0];
+    ncnn::VkMat& top_blob = top_blobs[0];
     const int elempack = bottom_blob.elempack;
     if (bottom_blob.empty() || bottom_blob.dims != 2 || bottom_blob.w != K_ || bottom_blob.h <= 0
         || (elempack != 1 && elempack != 4))
         return -1;
+
+    ncnn::VkMat up_blob;
+    if (fuse_swiglu_)
+    {
+        up_blob = bottom_blobs[1];
+        if (up_blob.empty() || up_blob.dims != 2 || up_blob.w != K_ || up_blob.h != bottom_blob.h
+            || up_blob.elempack != elempack || up_blob.elemsize != bottom_blob.elemsize)
+            return -1;
+    }
 
     const ncnn::Pipeline* pipe = (elempack == 4) ? pipeline_pack4_ : pipeline_;
     if (!pipe)
@@ -3143,7 +3377,7 @@ int QuantGemm::forward(const ncnn::VkMat& bottom_blob, ncnn::VkMat& top_blob, nc
     if (top_blob.empty())
         return -100;
 
-    if (calib_enabled_ && !calib_max_vk_.empty())
+    if (calib_enabled_ && !fuse_swiglu_ && !calib_max_vk_.empty())
     {
         const ncnn::Pipeline* cpipe = (elempack == 4) ? pipeline_calib_pack4_ : pipeline_calib_;
         if (cpipe)
@@ -3175,8 +3409,9 @@ int QuantGemm::forward(const ncnn::VkMat& bottom_blob, ncnn::VkMat& top_blob, nc
 
         ncnn::VkMat act_i8;
         ncnn::VkMat act_scale;
-        const bool cache_allowed = !calib_enabled_;
+        const bool cache_allowed = !calib_enabled_ && !fuse_swiglu_;
         bool cache_hit = false;
+        bool smooth_mismatch = false;
         if (cache_allowed)
         {
             std::lock_guard<std::mutex> lock(g_act_quant_cache_mu);
@@ -3187,12 +3422,29 @@ int QuantGemm::forward(const ncnn::VkMat& bottom_blob, ncnn::VkMat& top_blob, nc
                 && e->buf_offset == bottom_blob.offset
                 && e->M == M && e->K == K_ && e->elempack == elempack
                 && e->elemsize == bottom_blob.elemsize
-                && e->smooth_hash == smooth_hash_
                 && cmd.pending_dispatch_total() >= e->pending_after)
             {
-                act_i8 = e->act_i8;
-                act_scale = e->act_scale;
-                cache_hit = true;
+                if (e->smooth_hash == smooth_hash_)
+                {
+                    act_i8 = e->act_i8;
+                    act_scale = e->act_scale;
+                    cache_hit = true;
+                }
+                else
+                {
+                    smooth_mismatch = true;
+                }
+            }
+        }
+        if (act_quant_audit_enabled())
+        {
+            if (cache_hit)
+                g_act_quant_audit.hits.fetch_add(1, std::memory_order_relaxed);
+            else
+            {
+                g_act_quant_audit.misses.fetch_add(1, std::memory_order_relaxed);
+                if (smooth_mismatch)
+                    g_act_quant_audit.smooth_mismatch.fetch_add(1, std::memory_order_relaxed);
             }
         }
 
@@ -3209,13 +3461,16 @@ int QuantGemm::forward(const ncnn::VkMat& bottom_blob, ncnn::VkMat& top_blob, nc
             if (act_i8.empty() || act_scale.empty())
                 return -100;
 
-            // Pass 1: dynamic per-token INT8 activation quantization (with optional SmoothQuant inv_s[K])
-            std::vector<ncnn::VkMat> q_bindings(quant_act_smooth ? 4 : 3);
-            q_bindings[0] = bottom_blob;
-            q_bindings[1] = act_i8;
-            q_bindings[2] = act_scale;
+            // Pass 1: dynamic per-token INT8 activation quantization (with optional SmoothQuant inv_s[K] & fused SwiGLU)
+            std::vector<ncnn::VkMat> q_bindings;
+            q_bindings.reserve(5);
+            q_bindings.push_back(bottom_blob);
+            q_bindings.push_back(act_i8);
+            q_bindings.push_back(act_scale);
             if (quant_act_smooth)
-                q_bindings[3] = smooth_inv_s_vk_;
+                q_bindings.push_back(smooth_inv_s_vk_);
+            if (fuse_swiglu_)
+                q_bindings.push_back(up_blob);
 
             std::vector<ncnn::vk_constant_type> q_constants(2);
             q_constants[0].i = M;
@@ -3290,20 +3545,17 @@ int QuantGemm::forward(const ncnn::VkMat& bottom_blob, ncnn::VkMat& top_blob, nc
     if (qtype_ == kQTypeQ4_SQ || qtype_ == kQTypeQ8_SQ)
     {
         const bool is_w4 = (qtype_ == kQTypeQ4_SQ);
-        std::vector<ncnn::VkMat> bindings(is_w4 ? 6 : 5);
-        bindings[0] = bottom_blob;
-        bindings[1] = top_blob;
-        bindings[2] = qdata_vk_;
-        bindings[3] = scales_vk_;
+        std::vector<ncnn::VkMat> bindings;
+        bindings.reserve(7);
+        bindings.push_back(bottom_blob);
+        bindings.push_back(top_blob);
+        bindings.push_back(qdata_vk_);
+        bindings.push_back(scales_vk_);
         if (is_w4)
-        {
-            bindings[4] = sub_scales_vk_;
-            bindings[5] = smooth_inv_s_vk_;
-        }
-        else
-        {
-            bindings[4] = smooth_inv_s_vk_;
-        }
+            bindings.push_back(sub_scales_vk_);
+        bindings.push_back(smooth_inv_s_vk_);
+        if (fuse_swiglu_)
+            bindings.push_back(up_blob);
 
         std::vector<ncnn::vk_constant_type> constants(4);
         constants[0].i = M;
