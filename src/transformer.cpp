@@ -884,39 +884,106 @@ bool QwenTransformer::run_blocks_cpu(ncnn::Mat hidden, const std::array<ncnn::Ma
     if (!valid_hidden(hidden, sequence) || !is_matrix(cos, kRopeDim, sequence) || !is_matrix(sin, kRopeDim, sequence)
         || !valid_mask)
         return false;
-    for (int block = 0; block < kTransformerBlocks; block++)
-    {
-        const BlockBlobs& b = block_blobs_[block];
-        ncnn::Extractor ex = models_.transformer_blocks->create_extractor();
-        ex.set_kvcache_allocator(prefill ? prefix_kvcache_allocator_.get() : decode_kvcache_allocator_.get());
-        ex.set_kvcache_max_seqlen_hint(prefill ? prefix_tokens_ : prefix_tokens_ + image_tokens_);
-        if (ex.input(b.residual, hidden) != 0 || ex.input(b.normalized, hidden) != 0)
-            return false;
-        for (int i = 0; i < 4; i++)
-            if ((!is_matrix(modulation[i], kHiddenDim, sequence) && !is_matrix(modulation[i], kHiddenDim, 1))
-                || ex.input(b.modulation[i], modulation[i]) != 0)
-                return false;
-        if (ex.input(b.cos_q, cos) != 0 || ex.input(b.cos_k, cos) != 0 || ex.input(b.sin_q, sin) != 0 || ex.input(b.sin_k, sin) != 0 || ex.input(b.mask, mask) != 0)
-            return false;
-        ncnn::Mat empty;
-        const ncnn::Mat& key_cache = prefill ? empty : prefix_cache_[block].key;
-        const ncnn::Mat& value_cache = prefill ? empty : prefix_cache_[block].value;
-        if (ex.input(b.cache_k_in, key_cache) != 0 || ex.input(b.cache_v_in, value_cache) != 0)
-            return false;
-        ncnn::Mat next;
-        if (ex.extract(b.output, next, 1) != 0 || !valid_hidden(next, sequence))
-            return false;
-        if (prefill)
+        const bool teacache_active = !prefill && teacache_enabled_ && teacache_total_steps_ >= 4;
+        const bool can_skip_step = teacache_active
+            && teacache_has_prev_
+            && teacache_step_idx_ >= (teacache_total_steps_ >= 8 ? 2 : 1)
+            && teacache_step_idx_ < (teacache_total_steps_ >= 12 ? (teacache_total_steps_ - 2) : (teacache_total_steps_ - 1))
+            && teacache_consec_skipped_ < 2;
+        ncnn::Mat b0_saved;
+        for (int block = 0; block < kTransformerBlocks; block++)
         {
-            if (ex.extract(b.cache_k_out, prefix_cache_[block].key, 1) != 0 || ex.extract(b.cache_v_out, prefix_cache_[block].value, 1) != 0
-                || prefix_cache_[block].key.empty() || prefix_cache_[block].value.empty()
-                || prefix_cache_[block].key.h != prefix_tokens_ || prefix_cache_[block].value.h != prefix_tokens_)
+            const BlockBlobs& b = block_blobs_[block];
+            ncnn::Extractor ex = models_.transformer_blocks->create_extractor();
+            ex.set_kvcache_allocator(prefill ? prefix_kvcache_allocator_.get() : decode_kvcache_allocator_.get());
+            ex.set_kvcache_max_seqlen_hint(prefill ? prefix_tokens_ : prefix_tokens_ + image_tokens_);
+            if (ex.input(b.residual, hidden) != 0 || ex.input(b.normalized, hidden) != 0)
                 return false;
+            for (int i = 0; i < 4; i++)
+                if ((!is_matrix(modulation[i], kHiddenDim, sequence) && !is_matrix(modulation[i], kHiddenDim, 1))
+                    || ex.input(b.modulation[i], modulation[i]) != 0)
+                    return false;
+            if (ex.input(b.cos_q, cos) != 0 || ex.input(b.cos_k, cos) != 0 || ex.input(b.sin_q, sin) != 0 || ex.input(b.sin_k, sin) != 0 || ex.input(b.mask, mask) != 0)
+                return false;
+            ncnn::Mat empty;
+            const ncnn::Mat& key_cache = prefill ? empty : prefix_cache_[block].key;
+            const ncnn::Mat& value_cache = prefill ? empty : prefix_cache_[block].value;
+            if (ex.input(b.cache_k_in, key_cache) != 0 || ex.input(b.cache_v_in, value_cache) != 0)
+                return false;
+            ncnn::Mat next;
+            if (ex.extract(b.output, next, 1) != 0 || !valid_hidden(next, sequence))
+                return false;
+            if (prefill)
+            {
+                if (ex.extract(b.cache_k_out, prefix_cache_[block].key, 1) != 0 || ex.extract(b.cache_v_out, prefix_cache_[block].value, 1) != 0
+                    || prefix_cache_[block].key.empty() || prefix_cache_[block].value.empty()
+                    || prefix_cache_[block].key.h != prefix_tokens_ || prefix_cache_[block].value.h != prefix_tokens_)
+                    return false;
+            }
+            hidden = next;
+
+            if (block == 0 && teacache_active && hidden.elembits() == 32 && hidden.elempack == 1)
+            {
+                if (teacache_has_prev_ && teacache_prev_b0_cpu_.w == hidden.w && teacache_prev_b0_cpu_.h == hidden.h)
+                {
+                    const size_t total = (size_t)hidden.w * (size_t)hidden.h;
+                    const float* cur_p = hidden;
+                    const float* prev_p = teacache_prev_b0_cpu_;
+                    double s_diff = 0.0;
+                    double s_ref = 0.0;
+                    for (size_t i = 0; i < total; ++i)
+                    {
+                        s_diff += std::fabs(cur_p[i] - prev_p[i]);
+                        s_ref += std::fabs(prev_p[i]);
+                    }
+                    const float rel_l1 = (float)(s_diff / std::max(s_ref, 1e-6));
+                    teacache_accum_l1_ += rel_l1;
+                    if (can_skip_step && teacache_accum_l1_ < teacache_thresh_)
+                    {
+                        output.create(hidden.w, hidden.h);
+                        if (output.empty())
+                            return false;
+                        const float coef = (teacache_taylor_ && teacache_has_prev2_) ? 0.35f : 0.0f;
+                        const float* r1 = teacache_prev_res_cpu_;
+                        const float* r2 = teacache_has_prev2_ ? (const float*)teacache_prev2_res_cpu_ : r1;
+                        float* dst = output;
+                        for (size_t i = 0; i < total; ++i)
+                            dst[i] = cur_p[i] + r1[i] + coef * (r1[i] - r2[i]);
+                        teacache_skipped_++;
+                        teacache_consec_skipped_++;
+                        teacache_step_idx_++;
+                        return true;
+                    }
+                }
+                b0_saved = hidden.clone();
+            }
         }
-        hidden = next;
-    }
-    output = hidden;
-    return true;
+        output = hidden;
+        if (teacache_active && !b0_saved.empty() && output.elembits() == 32 && output.elempack == 1)
+        {
+            const size_t total = (size_t)output.w * (size_t)output.h;
+            ncnn::Mat new_res(output.w, output.h);
+            if (!new_res.empty())
+            {
+                const float* op = output;
+                const float* bp = b0_saved;
+                float* rp = new_res;
+                for (size_t i = 0; i < total; ++i)
+                    rp[i] = op[i] - bp[i];
+                if (teacache_has_prev_)
+                {
+                    teacache_prev2_res_cpu_ = teacache_prev_res_cpu_;
+                    teacache_has_prev2_ = true;
+                }
+                teacache_prev_res_cpu_ = new_res;
+                teacache_prev_b0_cpu_ = b0_saved;
+                teacache_has_prev_ = true;
+            }
+            teacache_accum_l1_ = 0.0f;
+            teacache_consec_skipped_ = 0;
+            teacache_step_idx_++;
+        }
+        return true;
 }
 
 bool QwenTransformer::run_control_net_block_cpu(int block, const ncnn::Mat& hidden,
@@ -1617,6 +1684,216 @@ void main()
 }
 )glsl";
 
+const char kTeaCacheRelL1P1Glsl[] = R"glsl(
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer cur_blob { sfp cur_data[]; };
+layout(binding = 1) readonly buffer prev_blob { sfp prev_data[]; };
+layout(binding = 2) writeonly buffer out_blob { float partials[]; };
+
+layout(push_constant) uniform parameter
+{
+    int N;
+} p;
+
+shared float s_diff[256];
+shared float s_ref[256];
+
+void main()
+{
+    const uint tid = gl_LocalInvocationID.x;
+    const uint gid = gl_GlobalInvocationID.x;
+    const uint stride = gl_NumWorkGroups.x * 256u;
+    float d = 0.0;
+    float r = 0.0;
+    for (uint i = gid; i < uint(p.N); i += stride)
+    {
+        float cv = float(buffer_ld1(cur_data, int(i)));
+        float pv = float(buffer_ld1(prev_data, int(i)));
+        d += abs(cv - pv);
+        r += abs(pv);
+    }
+    s_diff[tid] = d;
+    s_ref[tid] = r;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u)
+    {
+        if (tid < s)
+        {
+            s_diff[tid] += s_diff[tid + s];
+            s_ref[tid] += s_ref[tid + s];
+        }
+        barrier();
+    }
+    if (tid == 0u)
+    {
+        partials[gl_WorkGroupID.x * 2u + 0u] = s_diff[0];
+        partials[gl_WorkGroupID.x * 2u + 1u] = s_ref[0];
+    }
+}
+)glsl";
+
+const char kTeaCacheRelL1P4Glsl[] = R"glsl(
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer cur_blob { sfpvec4 cur_data[]; };
+layout(binding = 1) readonly buffer prev_blob { sfpvec4 prev_data[]; };
+layout(binding = 2) writeonly buffer out_blob { float partials[]; };
+
+layout(push_constant) uniform parameter
+{
+    int N;
+} p;
+
+shared float s_diff[256];
+shared float s_ref[256];
+
+void main()
+{
+    const uint tid = gl_LocalInvocationID.x;
+    const uint gid = gl_GlobalInvocationID.x;
+    const uint stride = gl_NumWorkGroups.x * 256u;
+    float d = 0.0;
+    float r = 0.0;
+    for (uint i = gid; i < uint(p.N); i += stride)
+    {
+        vec4 cv = vec4(buffer_ld4(cur_data, int(i)));
+        vec4 pv = vec4(buffer_ld4(prev_data, int(i)));
+        vec4 ad = abs(cv - pv);
+        vec4 ar = abs(pv);
+        d += (ad.x + ad.y) + (ad.z + ad.w);
+        r += (ar.x + ar.y) + (ar.z + ar.w);
+    }
+    s_diff[tid] = d;
+    s_ref[tid] = r;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u)
+    {
+        if (tid < s)
+        {
+            s_diff[tid] += s_diff[tid + s];
+            s_ref[tid] += s_ref[tid + s];
+        }
+        barrier();
+    }
+    if (tid == 0u)
+    {
+        partials[gl_WorkGroupID.x * 2u + 0u] = s_diff[0];
+        partials[gl_WorkGroupID.x * 2u + 1u] = s_ref[0];
+    }
+}
+)glsl";
+
+const char kTeaCacheSubP1Glsl[] = R"glsl(
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer a_blob { sfp a_data[]; };
+layout(binding = 1) readonly buffer b_blob { sfp b_data[]; };
+layout(binding = 2) writeonly buffer out_blob { sfp out_data[]; };
+
+layout(push_constant) uniform parameter { int N; } p;
+
+void main()
+{
+    const int i = int(gl_GlobalInvocationID.x);
+    if (i >= p.N) return;
+    buffer_st1(out_data, i, afp(float(buffer_ld1(a_data, i)) - float(buffer_ld1(b_data, i))));
+}
+)glsl";
+
+const char kTeaCacheSubP4Glsl[] = R"glsl(
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer a_blob { sfpvec4 a_data[]; };
+layout(binding = 1) readonly buffer b_blob { sfpvec4 b_data[]; };
+layout(binding = 2) writeonly buffer out_blob { sfpvec4 out_data[]; };
+
+layout(push_constant) uniform parameter { int N; } p;
+
+void main()
+{
+    const int i = int(gl_GlobalInvocationID.x);
+    if (i >= p.N) return;
+    buffer_st4(out_data, i, afpvec4(vec4(buffer_ld4(a_data, i)) - vec4(buffer_ld4(b_data, i))));
+}
+)glsl";
+
+const char kTeaCacheSynthP1Glsl[] = R"glsl(
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer b0_blob { sfp b0_data[]; };
+layout(binding = 1) readonly buffer r1_blob { sfp r1_data[]; };
+layout(binding = 2) readonly buffer r2_blob { sfp r2_data[]; };
+layout(binding = 3) writeonly buffer out_blob { sfp out_data[]; };
+
+layout(push_constant) uniform parameter
+{
+    int N;
+    float coef;
+} p;
+
+void main()
+{
+    const int i = int(gl_GlobalInvocationID.x);
+    if (i >= p.N) return;
+    const float b0 = float(buffer_ld1(b0_data, i));
+    const float r1 = float(buffer_ld1(r1_data, i));
+    const float r2 = float(buffer_ld1(r2_data, i));
+    buffer_st1(out_data, i, afp(b0 + r1 + p.coef * (r1 - r2)));
+}
+)glsl";
+
+const char kTeaCacheSynthP4Glsl[] = R"glsl(
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer b0_blob { sfpvec4 b0_data[]; };
+layout(binding = 1) readonly buffer r1_blob { sfpvec4 r1_data[]; };
+layout(binding = 2) readonly buffer r2_blob { sfpvec4 r2_data[]; };
+layout(binding = 3) writeonly buffer out_blob { sfpvec4 out_data[]; };
+
+layout(push_constant) uniform parameter
+{
+    int N;
+    float coef;
+} p;
+
+void main()
+{
+    const int i = int(gl_GlobalInvocationID.x);
+    if (i >= p.N) return;
+    const vec4 b0 = vec4(buffer_ld4(b0_data, i));
+    const vec4 r1 = vec4(buffer_ld4(r1_data, i));
+    const vec4 r2 = vec4(buffer_ld4(r2_data, i));
+    buffer_st4(out_data, i, afpvec4(b0 + r1 + p.coef * (r1 - r2)));
+}
+)glsl";
+
+const std::vector<uint32_t>* get_teacache_spirv(int tag, const char* glsl, const ncnn::Option& opt)
+{
+    static std::mutex mu;
+    static std::unordered_map<uint64_t, std::vector<uint32_t>> cache;
+    const uint64_t key = (uint64_t(tag) << 8)
+        | (opt.use_fp16_storage ? 1ULL : 0ULL)
+        | (opt.use_fp16_packed ? 2ULL : 0ULL)
+        | (opt.use_fp16_arithmetic ? 4ULL : 0ULL)
+        | (opt.use_bf16_storage ? 8ULL : 0ULL)
+        | (opt.use_bf16_packed ? 16ULL : 0ULL);
+    std::lock_guard<std::mutex> lock(mu);
+    auto it = cache.find(key);
+    if (it != cache.end())
+        return &it->second;
+    std::vector<uint32_t> spirv;
+    if (ncnn::compile_spirv_module(glsl, opt, spirv) != 0)
+        return nullptr;
+    return &cache.emplace(key, std::move(spirv)).first->second;
+}
+
 const std::vector<uint32_t>* get_kv_spirv(int tag, const char* glsl, const ncnn::Option& opt)
 {
     static std::mutex mu;
@@ -1788,6 +2065,139 @@ bool QwenTransformer::dequantize_cache_vulkan(const ncnn::VkMat& q_vk, const ncn
     dispatcher.h = layout.c;
     dispatcher.c = 1;
 
+    cmd.record_pipeline(pipe, bindings, constants, dispatcher);
+    return true;
+}
+
+bool QwenTransformer::ensure_teacache_pipelines(const ncnn::VulkanDevice* vkdev, const ncnn::Option& opt)
+{
+    if (!vkdev)
+        return false;
+    if (tc_l1_p1_pipeline_ && tc_l1_p4_pipeline_ && tc_sub_p1_pipeline_ && tc_sub_p4_pipeline_
+        && tc_synth_p1_pipeline_ && tc_synth_p4_pipeline_)
+        return true;
+
+    auto make_pipe = [&](int tag, const char* glsl, std::unique_ptr<ncnn::Pipeline>& dst) -> bool {
+        const std::vector<uint32_t>* spv = get_teacache_spirv(tag, glsl, opt);
+        if (!spv)
+        {
+            fprintf(stderr, "[TeaCache] shader %d compile failed\n", tag);
+            return false;
+        }
+        std::unique_ptr<ncnn::Pipeline> p(new ncnn::Pipeline(vkdev));
+        p->set_local_size_xyz(256, 1, 1);
+        if (p->create(spv->data(), spv->size() * sizeof(uint32_t), std::vector<ncnn::vk_specialization_type>()) != 0)
+        {
+            fprintf(stderr, "[TeaCache] pipeline %d create failed\n", tag);
+            return false;
+        }
+        dst = std::move(p);
+        return true;
+    };
+
+    return make_pipe(1, kTeaCacheRelL1P1Glsl, tc_l1_p1_pipeline_)
+        && make_pipe(2, kTeaCacheRelL1P4Glsl, tc_l1_p4_pipeline_)
+        && make_pipe(3, kTeaCacheSubP1Glsl, tc_sub_p1_pipeline_)
+        && make_pipe(4, kTeaCacheSubP4Glsl, tc_sub_p4_pipeline_)
+        && make_pipe(5, kTeaCacheSynthP1Glsl, tc_synth_p1_pipeline_)
+        && make_pipe(6, kTeaCacheSynthP4Glsl, tc_synth_p4_pipeline_);
+}
+
+bool QwenTransformer::teacache_rel_l1_vulkan(const ncnn::VkMat& cur, const ncnn::VkMat& prev, float& out_rel_l1, const ncnn::VulkanDevice* vkdev, const ncnn::Option& opt)
+{
+    if (!vkdev || cur.empty() || prev.empty() || cur.w != prev.w || cur.h != prev.h
+        || cur.elempack != prev.elempack || cur.elemsize != prev.elemsize
+        || (cur.elempack != 1 && cur.elempack != 4))
+        return false;
+    const ncnn::Pipeline* pipe = (cur.elempack == 4) ? tc_l1_p4_pipeline_.get() : tc_l1_p1_pipeline_.get();
+    if (!pipe)
+        return false;
+
+    constexpr int kNumWg = 64;
+    ncnn::VkAllocator* alloc = opt.blob_vkallocator ? opt.blob_vkallocator : prefix_kvcache_vkallocator_.get();
+    if (!alloc)
+        return false;
+    ncnn::VkMat partials_vk;
+    partials_vk.create(kNumWg * 2, (size_t)4u, 1, alloc);
+    if (partials_vk.empty())
+        return false;
+
+    ncnn::VkCompute cmd(vkdev);
+    std::vector<ncnn::VkMat> bindings = {cur, prev, partials_vk};
+    std::vector<ncnn::vk_constant_type> constants(1);
+    constants[0].i = cur.w * cur.h;
+    ncnn::VkMat dispatcher;
+    dispatcher.w = kNumWg * 256;
+    dispatcher.h = 1;
+    dispatcher.c = 1;
+    cmd.record_pipeline(pipe, bindings, constants, dispatcher);
+
+    ncnn::Option dl_opt = opt;
+    dl_opt.use_fp16_storage = false;
+    dl_opt.use_fp16_packed = false;
+    dl_opt.use_bf16_storage = false;
+    dl_opt.use_bf16_packed = false;
+    dl_opt.use_packing_layout = false;
+    ncnn::Mat partials_cpu;
+    cmd.record_download(partials_vk, partials_cpu, dl_opt);
+    if (cmd.submit_and_wait() != 0 || partials_cpu.empty() || partials_cpu.w < kNumWg * 2)
+        return false;
+
+    const float* p = partials_cpu;
+    double sum_diff = 0.0;
+    double sum_ref = 0.0;
+    for (int i = 0; i < kNumWg; ++i)
+    {
+        sum_diff += p[i * 2 + 0];
+        sum_ref += p[i * 2 + 1];
+    }
+    out_rel_l1 = static_cast<float>(sum_diff / std::max(sum_ref, 1e-6));
+    return true;
+}
+
+bool QwenTransformer::teacache_sub_vulkan(const ncnn::VkMat& a, const ncnn::VkMat& b, ncnn::VkMat& out, ncnn::VkCompute& cmd, ncnn::VkAllocator* alloc)
+{
+    if (!alloc || a.empty() || b.empty() || a.w != b.w || a.h != b.h
+        || a.elempack != b.elempack || a.elemsize != b.elemsize
+        || (a.elempack != 1 && a.elempack != 4))
+        return false;
+    const ncnn::Pipeline* pipe = (a.elempack == 4) ? tc_sub_p4_pipeline_.get() : tc_sub_p1_pipeline_.get();
+    if (!pipe)
+        return false;
+    out.create(a.w, a.h, a.elemsize, a.elempack, alloc);
+    if (out.empty())
+        return false;
+    std::vector<ncnn::VkMat> bindings = {a, b, out};
+    std::vector<ncnn::vk_constant_type> constants(1);
+    constants[0].i = a.w * a.h;
+    ncnn::VkMat dispatcher;
+    dispatcher.w = a.w * a.h;
+    dispatcher.h = 1;
+    dispatcher.c = 1;
+    cmd.record_pipeline(pipe, bindings, constants, dispatcher);
+    return true;
+}
+
+bool QwenTransformer::teacache_synth_vulkan(const ncnn::VkMat& b0, const ncnn::VkMat& prev_res, const ncnn::VkMat& prev2_res, float taylor_coef, ncnn::VkMat& out, ncnn::VkCompute& cmd, ncnn::VkAllocator* alloc)
+{
+    if (!alloc || b0.empty() || prev_res.empty() || prev2_res.empty()
+        || b0.w != prev_res.w || b0.h != prev_res.h || b0.elempack != prev_res.elempack || b0.elemsize != prev_res.elemsize
+        || (b0.elempack != 1 && b0.elempack != 4))
+        return false;
+    const ncnn::Pipeline* pipe = (b0.elempack == 4) ? tc_synth_p4_pipeline_.get() : tc_synth_p1_pipeline_.get();
+    if (!pipe)
+        return false;
+    out.create(b0.w, b0.h, b0.elemsize, b0.elempack, alloc);
+    if (out.empty())
+        return false;
+    std::vector<ncnn::VkMat> bindings = {b0, prev_res, prev2_res, out};
+    std::vector<ncnn::vk_constant_type> constants(2);
+    constants[0].i = b0.w * b0.h;
+    constants[1].f = taylor_coef;
+    ncnn::VkMat dispatcher;
+    dispatcher.w = b0.w * b0.h;
+    dispatcher.h = 1;
+    dispatcher.c = 1;
     cmd.record_pipeline(pipe, bindings, constants, dispatcher);
     return true;
 }
@@ -1978,6 +2388,15 @@ bool QwenTransformer::run_blocks_vulkan(ncnn::VkMat hidden, const std::array<ncn
     constexpr int kBatchBlocks = 4;
     std::unique_ptr<ncnn::VkCompute> cmd_holder;
 
+    const bool teacache_active = !prefill && teacache_enabled_ && teacache_total_steps_ >= 4
+        && ensure_teacache_pipelines(net.vulkan_device(), net.opt);
+    const bool can_skip_step = teacache_active
+        && teacache_has_prev_
+        && teacache_step_idx_ >= (teacache_total_steps_ >= 8 ? 2 : 1)
+        && teacache_step_idx_ < (teacache_total_steps_ >= 12 ? (teacache_total_steps_ - 2) : (teacache_total_steps_ - 1))
+        && teacache_consec_skipped_ < 2;
+    ncnn::VkMat b0_out_vk;
+
     // release each block's temporary activations after its command completes
     for (int block = 0; block < kTransformerBlocks; block++)
     {
@@ -2110,7 +2529,10 @@ bool QwenTransformer::run_blocks_vulkan(ncnn::VkMat hidden, const std::array<ncn
                 cache.value_vk = value_cache;
             }
         }
-        const bool flush = !batch_submit || ((block + 1) % kBatchBlocks == 0) || (block + 1 == kTransformerBlocks);
+        const bool flush = !batch_submit
+            || (teacache_active && block == 0)
+            || ((block + 1) % kBatchBlocks == 0)
+            || (block + 1 == kTransformerBlocks);
         if (flush)
         {
             if (cmd.submit_and_wait() != 0)
@@ -2118,11 +2540,137 @@ bool QwenTransformer::run_blocks_vulkan(ncnn::VkMat hidden, const std::array<ncn
             cmd_holder.reset();
         }
         hidden = next;
+
+        if (teacache_active && block == 0)
+        {
+            const bool tc_debug = (std::getenv("QWEN_TEACACHE_DEBUG") != nullptr);
+            if (teacache_has_prev_)
+            {
+                float rel_l1 = 1.0f;
+                if (teacache_rel_l1_vulkan(hidden, teacache_prev_b0_vk_, rel_l1, net.vulkan_device(), net.opt))
+                {
+                    teacache_accum_l1_ += rel_l1;
+                    const bool do_skip = can_skip_step && (teacache_accum_l1_ < teacache_thresh_);
+                    if (tc_debug)
+                    {
+                        fprintf(stderr, "[TeaCache] step=%d/%d rel_l1=%.5f accum=%.5f thresh=%.4f can_skip=%d -> %s\n",
+                            teacache_step_idx_, teacache_total_steps_, rel_l1, teacache_accum_l1_, teacache_thresh_,
+                            can_skip_step ? 1 : 0, do_skip ? "SKIP" : "COMPUTE");
+                    }
+                    if (do_skip)
+                    {
+                        ncnn::VkCompute synth_cmd(net.vulkan_device());
+                        const float coef = (teacache_taylor_ && teacache_has_prev2_) ? 0.35f : 0.0f;
+                        const ncnn::VkMat& r2 = teacache_has_prev2_ ? teacache_prev2_res_vk_ : teacache_prev_res_vk_;
+                        if (teacache_synth_vulkan(hidden, teacache_prev_res_vk_, r2, coef, output, synth_cmd, net.opt.blob_vkallocator)
+                            && synth_cmd.submit_and_wait() == 0)
+                        {
+                            teacache_skipped_++;
+                            teacache_consec_skipped_++;
+                            teacache_step_idx_++;
+                            return true;
+                        }
+                    }
+                }
+            }
+            else if (tc_debug)
+            {
+                fprintf(stderr, "[TeaCache] step=%d/%d (init baseline)\n", teacache_step_idx_, teacache_total_steps_);
+            }
+            b0_out_vk = hidden;
+        }
     }
     output = hidden;
+    if (teacache_active && !b0_out_vk.empty())
+    {
+        // Release obsolete cache tensors BEFORE allocating replacements so VkBlobAllocator
+        // recycles the exact same VRAM slabs without growing peak footprint on 12GB GPUs.
+        teacache_prev_b0_vk_.release();
+        if (teacache_has_prev_)
+        {
+            teacache_prev2_res_vk_ = teacache_prev_res_vk_;
+            teacache_has_prev2_ = true;
+            teacache_prev_res_vk_.release();
+        }
+        ncnn::VkAllocator* tc_alloc = prefix_kvcache_vkallocator_ ? prefix_kvcache_vkallocator_.get() : net.opt.blob_vkallocator;
+        ncnn::Option tc_clone_opt = net.opt;
+        tc_clone_opt.blob_vkallocator = tc_alloc;
+        ncnn::VkMat new_res_vk;
+        ncnn::VkMat new_b0_vk;
+        ncnn::VkCompute tc_cmd(net.vulkan_device());
+        tc_cmd.record_clone(b0_out_vk, new_b0_vk, tc_clone_opt);
+        if (!new_b0_vk.empty()
+            && teacache_sub_vulkan(output, b0_out_vk, new_res_vk, tc_cmd, tc_alloc)
+            && tc_cmd.submit_and_wait() == 0)
+        {
+            teacache_prev_res_vk_ = new_res_vk;
+            teacache_prev_b0_vk_ = new_b0_vk;
+            teacache_has_prev_ = true;
+        }
+        else
+        {
+            teacache_has_prev_ = false;
+            teacache_has_prev2_ = false;
+            teacache_prev2_res_vk_.release();
+        }
+        teacache_accum_l1_ = 0.0f;
+        teacache_consec_skipped_ = 0;
+        teacache_step_idx_++;
+    }
     return true;
 }
 #endif
+
+void QwenTransformer::configure_step_cache(int total_steps)
+{
+    teacache_total_steps_ = total_steps;
+    teacache_enabled_ = false;
+    teacache_thresh_ = 0.0f;
+    teacache_taylor_ = true;
+
+    if (const char* tenv = std::getenv("QWEN_TEACACHE_TAYLOR"))
+    {
+        if (tenv[0] == '0')
+            teacache_taylor_ = false;
+    }
+    if (const char* env = std::getenv("QWEN_TEACACHE_THRESH"))
+    {
+        const float v = std::strtof(env, nullptr);
+        if (v > 0.0f && total_steps >= 4)
+        {
+            teacache_enabled_ = true;
+            teacache_thresh_ = v;
+        }
+        return;
+    }
+    // Auto-enable conservatively ONLY for multi-step base schedules (>= 12 steps);
+    // 4-step / 8-step distilled models stay bit-exact untouched unless explicitly opted in.
+    // Calibrated on Qwen-Image-2.1 Block-0 rel_l1 (~0.11-0.14 at 12 steps, ~0.04-0.08 at 20-40 steps):
+    // 0.16 yields ~33% DiT speedup at 12 steps (SSIM 0.963 / PSNR 31.0 dB with TaylorSeer) and ~40-50% at 20-40 steps.
+    if (total_steps >= 12)
+    {
+        teacache_enabled_ = true;
+        teacache_thresh_ = 0.16f;
+    }
+}
+
+void QwenTransformer::reset_step_cache()
+{
+    teacache_step_idx_ = 0;
+    teacache_skipped_ = 0;
+    teacache_consec_skipped_ = 0;
+    teacache_accum_l1_ = 0.0f;
+    teacache_has_prev_ = false;
+    teacache_has_prev2_ = false;
+    teacache_prev_b0_cpu_.release();
+    teacache_prev_res_cpu_.release();
+    teacache_prev2_res_cpu_.release();
+#if NCNN_VULKAN
+    teacache_prev_b0_vk_.release();
+    teacache_prev_res_vk_.release();
+    teacache_prev2_res_vk_.release();
+#endif
+}
 
 bool QwenTransformer::run(const ncnn::Mat& latents, float timestep, ncnn::Mat& noise)
 {

@@ -1099,6 +1099,14 @@ bool QwenImageEditPipeline::generate(const EditRequest& request, EditTimings* ti
             for (size_t i = 0; i < (size_t)target_tokens * kLatent; i++)
                 values[i] = dist(gen);
 
+            pos_tr->configure_step_cache(steps);
+            pos_tr->reset_step_cache();
+            if (do_true_cfg && neg_tr)
+            {
+                neg_tr->configure_step_cache(steps);
+                neg_tr->reset_step_cache();
+            }
+
             for (int z = 0; z < steps; z++)
             {
                 if (is_cancelled())
@@ -1136,8 +1144,20 @@ bool QwenImageEditPipeline::generate(const EditRequest& request, EditTimings* ti
                 log_message(LogLevel::Info, "edit", "step %d/%d img=%d/%d ms=%.1f", z + 1, steps, b + 1, request.batch, elapsed_ms(step_begin));
             }
             if (transformer_ok)
+            {
+                if (pos_tr->step_cache_skipped() > 0 || (do_true_cfg && neg_tr && neg_tr->step_cache_skipped() > 0))
+                {
+                    fprintf(stderr, "[TeaCache] edit img=%d/%d pos_skipped=%d/%d neg_skipped=%d/%d (thresh=%.3f)\n",
+                        b + 1, request.batch,
+                        pos_tr->step_cache_skipped(), steps,
+                        (do_true_cfg && neg_tr) ? neg_tr->step_cache_skipped() : 0, steps,
+                        pos_tr->step_cache_threshold());
+                }
                 batch_latents[b] = std::move(target_latents);
+            }
         }
+        if (pos_tr) pos_tr->reset_step_cache();
+        if (neg_tr) neg_tr->reset_step_cache();
         denoise_ms = elapsed_ms(denoise_begin);
 
         // Adaptively retain prefix KV cache across repeated requests based on live GPU + host memory budget:

@@ -564,6 +564,14 @@ bool QwenImagePipeline::generate(const GenerateRequest& request, GenerateTimings
             if (!dump_prefix.empty())
                 write_f32(dump_prefix + ".rng_initial.f32", latents);
 
+            positive_transformer.configure_step_cache(steps);
+            positive_transformer.reset_step_cache();
+            if (do_true_cfg)
+            {
+                negative_transformer.configure_step_cache(steps);
+                negative_transformer.reset_step_cache();
+            }
+
             for (int z = 0; z < steps; z++)
             {
                 if (is_cancelled())
@@ -612,6 +620,14 @@ bool QwenImagePipeline::generate(const GenerateRequest& request, GenerateTimings
             }
             if (transformer_ok)
             {
+                if (positive_transformer.step_cache_skipped() > 0 || (do_true_cfg && negative_transformer.step_cache_skipped() > 0))
+                {
+                    fprintf(stderr, "[TeaCache] img=%d/%d pos_skipped=%d/%d neg_skipped=%d/%d (thresh=%.3f)\n",
+                        b + 1, request.batch,
+                        positive_transformer.step_cache_skipped(), steps,
+                        do_true_cfg ? negative_transformer.step_cache_skipped() : 0, steps,
+                        positive_transformer.step_cache_threshold());
+                }
                 if (!dump_prefix.empty())
                     write_f32(dump_prefix + ".final_latent.f32", latents);
                 batch_latents[b] = std::move(latents);

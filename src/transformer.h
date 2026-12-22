@@ -33,6 +33,11 @@ public:
     bool prepare_edit(const ncnn::Mat& condition_latents, const ncnn::Mat& text, const std::vector<unsigned char>& text_image_slots, const std::vector<TransformerImageShape>& image_shapes, float first_timestep, const ncnn::Mat& control_context = ncnn::Mat());
     bool run_edit(const ncnn::Mat& latents, float timestep, ncnn::Mat& noise);
 
+    void configure_step_cache(int total_steps);
+    void reset_step_cache();
+    int step_cache_skipped() const { return teacache_skipped_; }
+    float step_cache_threshold() const { return teacache_thresh_; }
+
 private:
     struct BlockBlobs
     {
@@ -105,6 +110,10 @@ private:
     bool ensure_kv_int8_pipelines(const ncnn::VulkanDevice* vkdev, const ncnn::Option& opt);
     bool quantize_cache_vulkan(const ncnn::VkMat& source, bool per_channel, ncnn::VkMat& q_vk, ncnn::VkMat& scale_vk, CacheLayout& layout, ncnn::VkCompute& cmd, ncnn::VkAllocator* alloc);
     bool dequantize_cache_vulkan(const ncnn::VkMat& q_vk, const ncnn::VkMat& scale_vk, const CacheLayout& layout, ncnn::VkMat& dst_bf16, ncnn::VkCompute& cmd, ncnn::VkAllocator* alloc);
+    bool ensure_teacache_pipelines(const ncnn::VulkanDevice* vkdev, const ncnn::Option& opt);
+    bool teacache_rel_l1_vulkan(const ncnn::VkMat& cur, const ncnn::VkMat& prev, float& out_rel_l1, const ncnn::VulkanDevice* vkdev, const ncnn::Option& opt);
+    bool teacache_sub_vulkan(const ncnn::VkMat& a, const ncnn::VkMat& b, ncnn::VkMat& out, ncnn::VkCompute& cmd, ncnn::VkAllocator* alloc);
+    bool teacache_synth_vulkan(const ncnn::VkMat& b0, const ncnn::VkMat& prev_res, const ncnn::VkMat& prev2_res, float taylor_coef, ncnn::VkMat& out, ncnn::VkCompute& cmd, ncnn::VkAllocator* alloc);
 #endif
 
     struct LayerCache
@@ -174,11 +183,33 @@ private:
     std::unique_ptr<ncnn::Pipeline> kv_dequant_pipeline_;
     std::unique_ptr<ncnn::Pipeline> kv_key_quant_pipeline_;
     std::unique_ptr<ncnn::Pipeline> kv_key_dequant_pipeline_;
+    std::unique_ptr<ncnn::Pipeline> tc_l1_p1_pipeline_;
+    std::unique_ptr<ncnn::Pipeline> tc_l1_p4_pipeline_;
+    std::unique_ptr<ncnn::Pipeline> tc_sub_p1_pipeline_;
+    std::unique_ptr<ncnn::Pipeline> tc_sub_p4_pipeline_;
+    std::unique_ptr<ncnn::Pipeline> tc_synth_p1_pipeline_;
+    std::unique_ptr<ncnn::Pipeline> tc_synth_p4_pipeline_;
+    ncnn::VkMat teacache_prev_b0_vk_;
+    ncnn::VkMat teacache_prev_res_vk_;
+    ncnn::VkMat teacache_prev2_res_vk_;
     ncnn::VkMat control_before_target_vk_;
     ncnn::VkMat target_cos_vk_;
     ncnn::VkMat target_sin_vk_;
     ncnn::VkMat target_mask_vk_;
 #endif
+    bool teacache_enabled_ = false;
+    bool teacache_taylor_ = true;
+    float teacache_thresh_ = 0.0f;
+    int teacache_total_steps_ = 0;
+    int teacache_step_idx_ = 0;
+    int teacache_skipped_ = 0;
+    int teacache_consec_skipped_ = 0;
+    float teacache_accum_l1_ = 0.0f;
+    bool teacache_has_prev_ = false;
+    bool teacache_has_prev2_ = false;
+    ncnn::Mat teacache_prev_b0_cpu_;
+    ncnn::Mat teacache_prev_res_cpu_;
+    ncnn::Mat teacache_prev2_res_cpu_;
     std::vector<LayerCache> prefix_cache_;
     std::vector<LayerCache> control_prefix_cache_;
     std::vector<int> joint_rows_;
