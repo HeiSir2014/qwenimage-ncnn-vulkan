@@ -1,4 +1,5 @@
 #include "lora.h"
+#include "quant_gemm.h"
 
 #include <algorithm>
 #include <cctype>
@@ -695,34 +696,128 @@ struct TransformerLoRA::Impl
         return it == tensors.end() ? nullptr : &it->second;
     }
 
-    const TensorInfo* find_lora_down(const std::string& stem) const
+    static constexpr const char* kLoraKeyPrefixes[] = {
+        "",
+        "diffusion_model.",
+        "model.diffusion_model.",
+        "transformer.",
+        "base_model.model.",
+        "base_model.model.transformer.",
+    };
+
+    const TensorInfo* find_prefixed(const std::string& key) const
     {
-        const char* suffixes[] = {
-            ".lora_down", ".lora_down.weight",
-            ".lora_A.default.weight", ".lora_A.weight"
-        };
-        for (const char* suffix : suffixes)
+        for (const char* prefix : kLoraKeyPrefixes)
         {
-            const TensorInfo* info = find(stem + suffix);
+            const TensorInfo* info = find(std::string(prefix) + key);
             if (info)
                 return info;
         }
         return nullptr;
     }
 
-    const TensorInfo* find_lora_up(const std::string& stem) const
+    bool resolve_stem_tensors(const std::string& stem,
+                              const TensorInfo*& down_out,
+                              const TensorInfo*& up_out,
+                              const TensorInfo*& alpha_out) const
     {
-        const char* suffixes[] = {
-            ".lora_up", ".lora_up.weight",
-            ".lora_B.default.weight", ".lora_B.weight"
+        static const char* const kDownSuffixes[] = {
+            ".lora_down", ".lora_down.weight",
+            ".lora_A.default.weight", ".lora_A.weight",
         };
-        for (const char* suffix : suffixes)
+        static const char* const kUpSuffixes[] = {
+            ".lora_up", ".lora_up.weight",
+            ".lora_B.default.weight", ".lora_B.weight",
+        };
+        static const char* const kAlphaSuffixes[] = {
+            ".alpha", ".lora_alpha",
+        };
+
+        auto try_base = [&](const std::string& base) -> bool
         {
-            const TensorInfo* info = find(stem + suffix);
-            if (info)
-                return info;
+            const TensorInfo* down = nullptr;
+            for (const char* sfx : kDownSuffixes)
+            {
+                down = find(base + sfx);
+                if (down)
+                    break;
+            }
+            if (!down)
+                return false;
+
+            const TensorInfo* up = nullptr;
+            for (const char* sfx : kUpSuffixes)
+            {
+                up = find(base + sfx);
+                if (up)
+                    break;
+            }
+            if (!up)
+                return false;
+
+            const TensorInfo* alpha = nullptr;
+            for (const char* sfx : kAlphaSuffixes)
+            {
+                alpha = find(base + sfx);
+                if (alpha)
+                    break;
+            }
+            down_out = down;
+            up_out = up;
+            alpha_out = alpha;
+            return true;
+        };
+
+        for (const char* prefix : kLoraKeyPrefixes)
+        {
+            if (try_base(std::string(prefix) + stem))
+                return true;
         }
-        return nullptr;
+
+        // Kohya underscore naming fallback (e.g. lora_unet_transformer_blocks_0_attn_to_q)
+        std::string kohya = "lora_unet_" + stem;
+        std::replace(kohya.begin(), kohya.end(), '.', '_');
+        return try_base(kohya);
+    }
+
+    bool resolve_layer_lora(TransformerPart part,
+                            const std::string& layer_name,
+                            std::string& match_key,
+                            const TensorInfo*& down_out,
+                            const TensorInfo*& up_out,
+                            const TensorInfo*& alpha_out,
+                            bool& is_fused_gate_up,
+                            int& gate_up_half) const
+    {
+        std::string stem;
+        if (!get_lora_stem(part, layer_name, stem))
+            return false;
+
+        match_key = stem;
+        is_fused_gate_up = false;
+        gate_up_half = 0;
+        if (resolve_stem_tensors(stem, down_out, up_out, alpha_out))
+            return true;
+
+        // ComfyUI / Ostris AI-Toolkit Qwen-Image-2.1 LoRAs store MLP gate+up fused
+        // as img_mlp.gate_up [2*12288, 4096], where rows [0..12288) are gemm_4
+        // (gate_layer -> Swish) and rows [12288..24576) are gemm_5 (proj -> Mul).
+        int block = 0;
+        int slot = 0;
+        if (part == TransformerPart::Blocks
+            && parse_block_gemm(layer_name, block, slot)
+            && (slot == 4 || slot == 5))
+        {
+            const std::string fused_stem = "transformer_blocks."
+                + std::to_string(block) + ".img_mlp.gate_up";
+            if (resolve_stem_tensors(fused_stem, down_out, up_out, alpha_out))
+            {
+                is_fused_gate_up = true;
+                gate_up_half = (slot == 4) ? 0 : 1;
+                return true;
+            }
+        }
+        return false;
     }
 
     const unsigned char* tensor_data(const TensorInfo& info) const
@@ -888,7 +983,7 @@ TransformerLoRA::TransformerLoRA(const std::string& path, float strength,
         if (!impl_->open_and_parse(path_, error_))
             return;
 
-        const TensorInfo* head = impl_->find("proj_out.weight");
+        const TensorInfo* head = impl_->find_prefixed("proj_out.weight");
         pdd_output_ = head && head->shape.size() == 3;
         if (pdd_output_ && (head->shape[0] != 4 || head->shape[1] != 64
                             || head->shape[2] != 4096))
@@ -899,9 +994,15 @@ TransformerLoRA::TransformerLoRA(const std::string& path, float strength,
         expected_targets_ = 0;
         const auto has_pair = [&](TransformerPart part, const std::string& layer_name)
         {
-            std::string stem;
-            return get_lora_stem(part, layer_name, stem)
-                && impl_->find_lora_down(stem) && impl_->find_lora_up(stem);
+            std::string match_key;
+            const TensorInfo* down = nullptr;
+            const TensorInfo* up = nullptr;
+            const TensorInfo* alpha = nullptr;
+            bool is_fused_gate_up = false;
+            int gate_up_half = 0;
+            return impl_->resolve_layer_lora(
+                part, layer_name, match_key, down, up, alpha,
+                is_fused_gate_up, gate_up_half);
         };
         for (int block = 0; block < 32; block++)
         {
@@ -1126,9 +1227,17 @@ bool TransformerLoRA::load_control_projection(const std::string& layer_name,
 bool TransformerLoRA::is_target_layer(TransformerPart part,
                                       const std::string& layer_name) const
 {
-    std::string stem;
-    return valid_ && get_lora_stem(part, layer_name, stem)
-        && impl_->find_lora_down(stem) && impl_->find_lora_up(stem);
+    if (!valid_)
+        return false;
+    std::string match_key;
+    const TensorInfo* down = nullptr;
+    const TensorInfo* up = nullptr;
+    const TensorInfo* alpha = nullptr;
+    bool is_fused_gate_up = false;
+    int gate_up_half = 0;
+    return impl_->resolve_layer_lora(
+        part, layer_name, match_key, down, up, alpha,
+        is_fused_gate_up, gate_up_half);
 }
 
 bool TransformerLoRA::load_layer_lora(TransformerPart part,
@@ -1137,20 +1246,31 @@ bool TransformerLoRA::load_layer_lora(TransformerPart part,
                                       ncnn::Mat& down, ncnn::Mat& up,
                                       float& output_scale)
 {
-    std::string stem;
-    if (!valid_ || !get_lora_stem(part, layer_name, stem))
-        return false;
-
-    const TensorInfo* down_info = impl_->find_lora_down(stem);
-    const TensorInfo* up_info = impl_->find_lora_up(stem);
-    if (!down_info || !up_info)
+    if (output_dim <= 0 || input_dim <= 0)
     {
-        error_ = "missing LoRA tensors for " + stem;
+        error_ = "invalid target dimensions for " + layer_name;
         return false;
     }
+    std::string stem;
+    const TensorInfo* down_info = nullptr;
+    const TensorInfo* up_info = nullptr;
+    const TensorInfo* alpha_info = nullptr;
+    bool is_fused_gate_up = false;
+    int gate_up_half = 0;
+    if (!valid_
+        || !impl_->resolve_layer_lora(part, layer_name, stem, down_info,
+                                      up_info, alpha_info, is_fused_gate_up,
+                                      gate_up_half))
+    {
+        error_ = "missing LoRA tensors for " + layer_name;
+        return false;
+    }
+
+    const size_t expected_up_rows =
+        is_fused_gate_up ? (size_t)output_dim * 2u : (size_t)output_dim;
     if (down_info->shape.size() != 2 || up_info->shape.size() != 2
         || down_info->shape[1] != (size_t)input_dim
-        || up_info->shape[0] != (size_t)output_dim
+        || up_info->shape[0] != expected_up_rows
         || down_info->shape[0] != up_info->shape[1]
         || down_info->shape[0] == 0
         || down_info->shape[0] > (size_t)std::numeric_limits<int>::max())
@@ -1161,8 +1281,6 @@ bool TransformerLoRA::load_layer_lora(TransformerPart part,
 
     const int rank = (int)down_info->shape[0];
     float alpha = (float)rank;
-    const TensorInfo* alpha_info = impl_->find(stem + ".alpha");
-    if (!alpha_info) alpha_info = impl_->find(stem + ".lora_alpha");
     if (alpha_info)
     {
         if (tensor_element_count(*alpha_info) != 1)
@@ -1182,13 +1300,16 @@ bool TransformerLoRA::load_layer_lora(TransformerPart part,
     }
 
     const size_t down_count = tensor_element_count(*down_info);
-    const size_t up_count = tensor_element_count(*up_info);
+    const size_t up_row_offset =
+        (is_fused_gate_up && gate_up_half == 1) ? (size_t)output_dim : 0u;
+    const size_t up_elem_offset = up_row_offset * (size_t)rank;
+    const size_t up_count = (size_t)output_dim * (size_t)rank;
     float* down_ptr = static_cast<float*>(down.data);
     float* up_ptr = static_cast<float*>(up.data);
     for (size_t i = 0; i < down_count; i++)
         down_ptr[i] = impl_->tensor_value(*down_info, i);
     for (size_t i = 0; i < up_count; i++)
-        up_ptr[i] = impl_->tensor_value(*up_info, i);
+        up_ptr[i] = impl_->tensor_value(*up_info, up_elem_offset + i);
 
     output_scale = strength_ * alpha / (float)rank;
     if (!std::isfinite(output_scale))
@@ -1230,7 +1351,7 @@ bool TransformerLoRA::load_norm_weight(TransformerPart part,
         return false;
     }
 
-    const TensorInfo* info = impl_->find(key);
+    const TensorInfo* info = impl_->find_prefixed(key);
     if (!info)
         return false;
     if (tensor_element_count(*info) != (size_t)size)
@@ -1258,7 +1379,7 @@ bool TransformerLoRA::load_output_heads(int output_dim, int input_dim,
 {
     if (!valid_ || !pdd_output_)
         return false;
-    const TensorInfo* info = impl_->find("proj_out.weight");
+    const TensorInfo* info = impl_->find_prefixed("proj_out.weight");
     if (!info || info->shape.size() != 3 || info->shape[0] != 4
         || info->shape[1] != (size_t)output_dim
         || info->shape[2] != (size_t)input_dim)
@@ -1959,9 +2080,226 @@ private:
     bool is_after_ = false;
 };
 
+class AdapterQuantGemm final : public ncnn::Layer
+{
+public:
+    explicit AdapterQuantGemm(LayerRegistry* registry)
+        : registry_(registry), base_(new QuantGemm())
+    {
+        copy_layer_flags(this, base_);
+#if NCNN_VULKAN
+        base_->vkdev = vkdev;
+#endif
+    }
+
+    ~AdapterQuantGemm() override
+    {
+        delete add_;
+        delete up_;
+        delete down_;
+        delete base_;
+    }
+
+    int load_param(const ncnn::ParamDict& pd) override
+    {
+        const int ret = base_->load_param(pd);
+        if (ret != 0)
+            return ret;
+        copy_layer_flags(this, base_);
+#if NCNN_VULKAN
+        base_->vkdev = vkdev;
+#endif
+        output_dim_ = pd.get(1, 0);
+        input_dim_ = pd.get(2, 0);
+        const int fuse_swiglu = pd.get(4, 0);
+        if (registry_ && registry_->lora && !registry_->lora->has_pdd_output())
+        {
+            target_ = registry_->lora->is_target_layer(registry_->part, name);
+            if (target_)
+            {
+                if (fuse_swiglu != 0)
+                {
+                    fprintf(stderr, "AdapterQuantGemm: LoRA target '%s' cannot run with fused SwiGLU (4=1)\n",
+                            name.c_str());
+                    return -1;
+                }
+                // CPU Gemm/BinaryOp sublayers expect FP32 Mat; Vulkan bf16_storage is controlled independently.
+                support_bf16_storage = false;
+            }
+        }
+        return 0;
+    }
+
+    int load_model(const ncnn::ModelBin& mb) override
+    {
+        const int ret = base_->load_model(mb);
+        if (ret != 0)
+            return ret;
+        if (!target_)
+            return 0;
+
+        ncnn::Mat down_weights;
+        ncnn::Mat up_weights;
+        float output_scale = 0.f;
+        if (!registry_->lora->load_layer_lora(
+                registry_->part, name, output_dim_, input_dim_,
+                down_weights, up_weights, output_scale))
+            return -1;
+
+        const int rank = down_weights.h;
+        down_ = create_gemm();
+        up_ = create_gemm();
+        add_ = create_binaryop();
+        if (!down_ || !up_ || !add_
+            || !configure_gemm(down_, rank, input_dim_, down_weights, 1.f)
+            || !configure_gemm(up_, output_dim_, rank, up_weights, output_scale))
+            return -1;
+
+        ncnn::ParamDict add_pd;
+        add_pd.set(0, 0);
+        add_pd.set(1, 0);
+        add_pd.set(2, 0.f);
+        if (add_->load_param(add_pd) != 0)
+            return -1;
+#if NCNN_VULKAN
+        down_->vkdev = vkdev;
+        up_->vkdev = vkdev;
+        add_->vkdev = vkdev;
+#endif
+        return 0;
+    }
+
+    int create_pipeline(const ncnn::Option& opt) override
+    {
+#if NCNN_VULKAN
+        if (opt.use_vulkan_compute)
+        {
+            base_->vkdev = vkdev;
+            if (base_->create_pipeline(opt) != 0)
+                return -1;
+            if (target_)
+            {
+                down_->vkdev = vkdev;
+                up_->vkdev = vkdev;
+                add_->vkdev = vkdev;
+                if (down_->create_pipeline(opt) != 0
+                    || up_->create_pipeline(opt) != 0
+                    || add_->create_pipeline(opt) != 0)
+                    return -1;
+            }
+        }
+#else
+        (void)opt;
+#endif
+        return 0;
+    }
+
+    int destroy_pipeline(const ncnn::Option& opt) override
+    {
+        int ret = 0;
+        if (add_ && add_->destroy_pipeline(opt) != 0) ret = -1;
+        if (up_ && up_->destroy_pipeline(opt) != 0) ret = -1;
+        if (down_ && down_->destroy_pipeline(opt) != 0) ret = -1;
+        if (base_ && base_->destroy_pipeline(opt) != 0) ret = -1;
+        return ret;
+    }
+
+#if NCNN_VULKAN
+    int upload_model(ncnn::VkTransfer& cmd, const ncnn::Option& opt) override
+    {
+        if (base_->upload_model(cmd, opt) != 0)
+            return -1;
+        if (target_ && (down_->upload_model(cmd, opt) != 0
+                        || up_->upload_model(cmd, opt) != 0))
+            return -1;
+        return 0;
+    }
+#endif
+
+    int forward(const std::vector<ncnn::Mat>& bottom_blobs,
+                std::vector<ncnn::Mat>& top_blobs,
+                const ncnn::Option& opt) const override
+    {
+        if (!target_)
+            return base_->forward(bottom_blobs, top_blobs, opt);
+
+        std::vector<ncnn::Mat> base_top(1);
+        std::vector<ncnn::Mat> down_top(1);
+        std::vector<ncnn::Mat> lora_top(1);
+        if (base_->forward(bottom_blobs, base_top, opt) != 0
+            || down_->forward(bottom_blobs, down_top, opt) != 0
+            || up_->forward(down_top, lora_top, opt) != 0)
+            return -100;
+        std::vector<ncnn::Mat> add_bottoms = {base_top[0], lora_top[0]};
+        return add_->forward(add_bottoms, top_blobs, opt);
+    }
+
+    int forward(const ncnn::Mat& bottom_blob, ncnn::Mat& top_blob,
+                const ncnn::Option& opt) const override
+    {
+        std::vector<ncnn::Mat> bottom_blobs(1, bottom_blob);
+        std::vector<ncnn::Mat> top_blobs(1);
+        const int ret = forward(bottom_blobs, top_blobs, opt);
+        if (ret == 0)
+            top_blob = top_blobs[0];
+        return ret;
+    }
+
+#if NCNN_VULKAN
+    int forward(const std::vector<ncnn::VkMat>& bottom_blobs,
+                std::vector<ncnn::VkMat>& top_blobs, ncnn::VkCompute& cmd,
+                const ncnn::Option& opt) const override
+    {
+        if (!target_)
+            return static_cast<ncnn::Layer*>(base_)->forward(
+                bottom_blobs, top_blobs, cmd, opt);
+
+        std::vector<ncnn::VkMat> base_top(1);
+        std::vector<ncnn::VkMat> down_top(1);
+        std::vector<ncnn::VkMat> lora_top(1);
+        if (static_cast<ncnn::Layer*>(base_)->forward(
+                bottom_blobs, base_top, cmd, opt) != 0
+            || static_cast<ncnn::Layer*>(down_)->forward(
+                bottom_blobs, down_top, cmd, opt) != 0
+            || static_cast<ncnn::Layer*>(up_)->forward(
+                down_top, lora_top, cmd, opt) != 0)
+            return -100;
+        std::vector<ncnn::VkMat> add_bottoms = {base_top[0], lora_top[0]};
+        return static_cast<ncnn::Layer*>(add_)->forward(
+            add_bottoms, top_blobs, cmd, opt);
+    }
+
+    int forward(const ncnn::VkMat& bottom_blob, ncnn::VkMat& top_blob,
+                ncnn::VkCompute& cmd, const ncnn::Option& opt) const override
+    {
+        std::vector<ncnn::VkMat> bottom_blobs(1, bottom_blob);
+        std::vector<ncnn::VkMat> top_blobs(1);
+        const int ret = forward(bottom_blobs, top_blobs, cmd, opt);
+        if (ret == 0)
+            top_blob = top_blobs[0];
+        return ret;
+    }
+#endif
+
+private:
+    LayerRegistry* registry_ = nullptr;
+    QuantGemm* base_ = nullptr;
+    ncnn::Layer* down_ = nullptr;
+    ncnn::Layer* up_ = nullptr;
+    ncnn::Layer* add_ = nullptr;
+    int output_dim_ = 0;
+    int input_dim_ = 0;
+    bool target_ = false;
+};
+
 ncnn::Layer* lora_layer_creator(void* userdata)
 {
     return new AdapterGemm(static_cast<LayerRegistry*>(userdata));
+}
+
+ncnn::Layer* lora_quant_gemm_layer_creator(void* userdata)
+{
+    return new AdapterQuantGemm(static_cast<LayerRegistry*>(userdata));
 }
 
 ncnn::Layer* rmsnorm_layer_creator(void* userdata)
@@ -2031,6 +2369,14 @@ int register_transformer_lora(ncnn::Net& net, TransformerLoRA* lora,
     if (net.register_custom_layer("Gemm", lora_layer_creator,
                                   adapter_layer_destroyer, &registry) != 0)
         return -1;
+    // Wrap QuantGemm blocks for runtime non-PDD LoRAs; PDD LoRAs (Fun-Acc-4Step)
+    // remain pre-fused in quantized blocks to avoid double-applying block deltas.
+    if (part == TransformerPart::Blocks && lora->has_lora() && !lora->has_pdd_output())
+    {
+        if (net.register_custom_layer("QuantGemm", lora_quant_gemm_layer_creator,
+                                      adapter_layer_destroyer, &registry) != 0)
+            return -1;
+    }
     if (net.register_custom_layer("RMSNorm", rmsnorm_layer_creator,
                                   adapter_layer_destroyer, &registry) != 0)
         return -1;

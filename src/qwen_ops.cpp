@@ -3209,7 +3209,8 @@ bool rewrite_qwen_dit_fused_param(
     bool enable_adaln_swiglu,
     bool enable_sage,
     const ncnn::VulkanDevice* vkdev,
-    bool use_cooperative_matrix)
+    bool use_cooperative_matrix,
+    bool allow_swiglu_gemm_fuse)
 {
     if (!enable_adaln_swiglu && !enable_sage)
         return true;
@@ -3258,7 +3259,8 @@ bool rewrite_qwen_dit_fused_param(
         if (env && env[0] != '\0' && std::strcmp(env, "0") != 0)
             enable_qkv_fuse = false;
     }
-    const bool enable_swiglu_gemm_fuse = qwen_swiglu_gemm_fuse_enabled(vkdev, use_cooperative_matrix);
+    const bool enable_swiglu_gemm_fuse =
+        allow_swiglu_gemm_fuse && qwen_swiglu_gemm_fuse_enabled(vkdev, use_cooperative_matrix);
 
     // 1. Fuse LayerNorm(2=0) + BinaryOp(add 1) + BinaryOp(mul) -> QwenAdaLNAffine
     if (enable_adaln_swiglu)

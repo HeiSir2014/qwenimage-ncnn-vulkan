@@ -242,7 +242,11 @@ bool load_transformer_blocks_net(ncnn::Net& net, const ModelFiles& files, const 
         fprintf(stderr, "failed to prepare transformer KV-cache param %s\n", files.param.c_str());
         return false;
     }
-    if (!rewrite_qwen_dit_fused_param(param, true, qwen_sage_attention_enabled(), target_vkdev, net.opt.use_cooperative_matrix))
+    // Non-PDD runtime LoRAs wrap QuantGemm blocks (including img_mlp.out / gemm_6),
+    // which requires the standard single-input [silu(gate)*up] tensor rather than
+    // the 2-input fused SwiGLU+QuantGemm shortcut.
+    const bool allow_swiglu_gemm_fuse = !(lora && lora->has_lora() && !lora->has_pdd_output());
+    if (!rewrite_qwen_dit_fused_param(param, true, qwen_sage_attention_enabled(), target_vkdev, net.opt.use_cooperative_matrix, allow_swiglu_gemm_fuse))
     {
         fprintf(stderr, "failed to rewrite fused transformer param %s\n", files.param.c_str());
         return false;

@@ -25,7 +25,8 @@ bool rewrite_qwen_dit_fused_param(
     bool enable_adaln_swiglu,
     bool enable_sage,
     const ncnn::VulkanDevice* vkdev = nullptr,
-    bool use_cooperative_matrix = false);
+    bool use_cooperative_matrix = false,
+    bool allow_swiglu_gemm_fuse = true);
 
 // Rewrites text_encoder.ncnn.param in-memory to:
 // 1. Optionally prune unused multimodal edit_* zero-input branches for pure T2I
