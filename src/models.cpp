@@ -776,11 +776,53 @@ bool QwenModelSet::load_vae_decoder(const ModelPaths& paths, const RuntimeConfig
     return true;
 }
 
+namespace {
+std::string make_transformer_config_prefix(
+    const ModelPaths& paths,
+    const std::string& lora_path,
+    float lora_scale,
+    const std::string& controlnet_path,
+    float control_scale)
+{
+    return paths.transformer_blocks.bin + "|" + lora_path + "|" + std::to_string(lora_scale)
+        + "|" + controlnet_path + "|" + std::to_string(control_scale) + "|";
+}
+}
+
+bool QwenModelSet::has_resident_transformer_in_vram(
+    const ModelPaths& paths,
+    const std::string& lora_path,
+    float lora_scale,
+    const std::string& controlnet_path,
+    float control_scale) const
+{
+    if (!transformer_blocks || !transformer_input || !transformer_output)
+        return false;
+    const std::string vram_key = make_transformer_config_prefix(
+        paths, lora_path, lora_scale, controlnet_path, control_scale) + "0";
+    return cached_transformer_key_ == vram_key;
+}
+
+void QwenModelSet::unload_transformer_if_config_changed(
+    const ModelPaths& paths,
+    const std::string& lora_path,
+    float lora_scale,
+    const std::string& controlnet_path,
+    float control_scale)
+{
+    if (!transformer_blocks && !transformer_input && !transformer_output)
+        return;
+    const std::string prefix = make_transformer_config_prefix(
+        paths, lora_path, lora_scale, controlnet_path, control_scale);
+    if (cached_transformer_key_.compare(0, prefix.size(), prefix) != 0)
+        unload_transformer();
+}
+
 bool QwenModelSet::load_transformer(const ModelPaths& paths, const RuntimeConfig& config, const std::string& lora_path, float lora_scale, const std::string& controlnet_path, float control_scale)
 {
-    const std::string key = paths.transformer_blocks.bin + "|" + lora_path + "|" + std::to_string(lora_scale)
-        + "|" + controlnet_path + "|" + std::to_string(control_scale)
-        + "|" + (config.use_weights_in_host_memory ? "1" : "0");
+    const std::string key = make_transformer_config_prefix(
+        paths, lora_path, lora_scale, controlnet_path, control_scale)
+        + (config.use_weights_in_host_memory ? "1" : "0");
     if (config.keep_resident && transformer_blocks && transformer_input && transformer_output
         && cached_transformer_key_ == key)
         return true;

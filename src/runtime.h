@@ -88,7 +88,7 @@ bool initialize_memory_budget(RuntimeConfig& config);
 uint64_t get_system_memory_bytes();
 
 // resolve the transformer policy once the actual prefix lengths are available
-bool configure_auto_low_vram(RuntimeConfig& config, int width, int height, int prefix_tokens, int negative_prefix_tokens, uint64_t transformer_weights, bool use_prefix_cache = true, int kv_layers = 32);
+bool configure_auto_low_vram(RuntimeConfig& config, int width, int height, int prefix_tokens, int negative_prefix_tokens, uint64_t transformer_weights, bool use_prefix_cache = true, int kv_layers = 32, bool transformer_already_resident_in_vram = false);
 
 #if NCNN_VULKAN
 bool has_separate_host_heap(const ncnn::VulkanDevice* vkdev);

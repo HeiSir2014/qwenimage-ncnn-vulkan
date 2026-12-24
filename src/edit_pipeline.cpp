@@ -524,9 +524,13 @@ bool QwenImageEditPipeline::generate(const EditRequest& request, EditTimings* ti
         }
         if (!request.encode_only)
         {
+            models().unload_transformer_if_config_changed(
+                paths_, request.lora_path, request.lora_scale, request.controlnet_path, request.control_scale);
+            const bool transformer_already_in_vram = models().has_resident_transformer_in_vram(
+                paths_, request.lora_path, request.lora_scale, request.controlnet_path, request.control_scale);
             uint64_t transformer_weights = 0;
             if (!get_transformer_weight_size(paths_, transformer_weights, request.controlnet_path, request.lora_path)
-                || !configure_auto_low_vram(config_, request.width, request.height, prefix_tokens, negative_prefix_tokens, transformer_weights, true, request.controlnet_path.empty() ? 32 : 48))
+                || !configure_auto_low_vram(config_, request.width, request.height, prefix_tokens, negative_prefix_tokens, transformer_weights, true, request.controlnet_path.empty() ? 32 : 48, transformer_already_in_vram))
                 return false;
         }
     }
@@ -667,7 +671,12 @@ bool QwenImageEditPipeline::generate(const EditRequest& request, EditTimings* ti
     uint64_t transformer_weights = 0;
     if (!request.encode_only)
     {
-        if (!get_transformer_weight_size(paths_, transformer_weights, request.controlnet_path, request.lora_path) || !configure_auto_low_vram(config_, request.width, request.height, prefix_tokens, negative_prefix_tokens, transformer_weights, true, request.controlnet_path.empty() ? 32 : 48))
+        models().unload_transformer_if_config_changed(
+            paths_, request.lora_path, request.lora_scale, request.controlnet_path, request.control_scale);
+        const bool transformer_already_in_vram = models().has_resident_transformer_in_vram(
+            paths_, request.lora_path, request.lora_scale, request.controlnet_path, request.control_scale);
+        if (!get_transformer_weight_size(paths_, transformer_weights, request.controlnet_path, request.lora_path)
+            || !configure_auto_low_vram(config_, request.width, request.height, prefix_tokens, negative_prefix_tokens, transformer_weights, true, request.controlnet_path.empty() ? 32 : 48, transformer_already_in_vram))
             return false;
     }
 

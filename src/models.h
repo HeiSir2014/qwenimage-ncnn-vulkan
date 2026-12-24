@@ -54,6 +54,8 @@ struct QwenModelSet
     bool load_vae_encoder(const ModelPaths& paths, const RuntimeConfig& config);
     bool load_vae_decoder(const ModelPaths& paths, const RuntimeConfig& config);
     bool load_transformer(const ModelPaths& paths, const RuntimeConfig& config, const std::string& lora_path = std::string(), float lora_scale = 1.f, const std::string& controlnet_path = std::string(), float control_scale = 1.f);
+    bool has_resident_transformer_in_vram(const ModelPaths& paths, const std::string& lora_path = std::string(), float lora_scale = 1.f, const std::string& controlnet_path = std::string(), float control_scale = 1.f) const;
+    void unload_transformer_if_config_changed(const ModelPaths& paths, const std::string& lora_path = std::string(), float lora_scale = 1.f, const std::string& controlnet_path = std::string(), float control_scale = 1.f);
 
     void unload_text_encoder();
     void unload_vision_encoder();

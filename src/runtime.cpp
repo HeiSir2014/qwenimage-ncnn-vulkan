@@ -255,7 +255,7 @@ bool select_transformer_memory(RuntimeConfig& config, uint64_t budget, bool sepa
 }
 }
 
-bool configure_auto_low_vram(RuntimeConfig& config, int width, int height, int prefix_tokens, int negative_prefix_tokens, uint64_t transformer_weights, bool use_prefix_cache, int kv_layers)
+bool configure_auto_low_vram(RuntimeConfig& config, int width, int height, int prefix_tokens, int negative_prefix_tokens, uint64_t transformer_weights, bool use_prefix_cache, int kv_layers, bool transformer_already_resident_in_vram)
 {
     config.use_weights_in_host_memory = config.low_vram > 0;
     config.use_kvcache_in_host_memory = false;
@@ -278,7 +278,26 @@ bool configure_auto_low_vram(RuntimeConfig& config, int width, int height, int p
         device = ncnn::get_default_gpu_index();
     const ncnn::VulkanDevice* vkdev = ncnn::get_gpu_device(device);
     const uint64_t mib = 1024 * 1024;
-    const uint64_t raw_budget = get_gpu_memory_budget(config, vkdev);
+    uint64_t raw_budget = get_gpu_memory_budget(config, vkdev);
+#ifdef _WIN32
+    // Windows WDDM proactively trims VK_EXT_memory_budget's heapBudget by ~1 GiB while
+    // our own resident transformer occupies VRAM. Compensate up to 1.25 GiB (capped at
+    // startup idle budget) only when the exact requested transformer is already resident
+    // in VRAM, preventing false low_vram=1 eviction while still honoring real external
+    // VRAM pressure from other apps.
+    if (transformer_already_resident_in_vram
+        && config.gpu_memory_budget != UINT64_MAX
+        && raw_budget < config.gpu_memory_budget)
+    {
+        const uint64_t wddm_self_trim_allowance = 1280ULL * mib;
+        const uint64_t recovered = raw_budget <= UINT64_MAX - wddm_self_trim_allowance
+            ? raw_budget + wddm_self_trim_allowance
+            : UINT64_MAX;
+        raw_budget = std::min(config.gpu_memory_budget, recovered);
+    }
+#else
+    (void)transformer_already_resident_in_vram;
+#endif
     const bool separate_host = has_separate_host_heap(vkdev);
     // Reserve realistic headroom for OS/display compositor, Vulkan allocator fragmentation,
     // and sibling resident modules (VAE/Vision/Cutout) so borderline cases (e.g. 15.18GB vs 15.29GB
