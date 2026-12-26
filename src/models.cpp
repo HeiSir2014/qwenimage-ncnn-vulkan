@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <cctype>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <sstream>
 #include <vector>
