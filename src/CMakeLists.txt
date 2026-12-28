@@ -36,6 +36,7 @@ set(QWENIMAGE_CORE_SOURCES
     edit_input.cpp
     birefnet.cpp
     birefnet_vulkan_ops.cpp
+    face_engine.cpp
 )
 
 add_library(qwenimage_core STATIC ${QWENIMAGE_CORE_SOURCES})

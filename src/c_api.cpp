@@ -22,6 +22,7 @@
 
 #include "gpu.h"
 #include "birefnet.h"
+#include "face_engine.h"
 #include "edit_input.h"
 #include "quant_gemm.h"
 #include "qwen_ops.h"
@@ -1099,6 +1100,233 @@ QI_API void qi_cutout_result_free(qi_cutout_result_t* result)
     }
     result->image_size = 0;
     result->mask_size = 0;
+}
+
+/* ── Dual-Core Face Engine C ABI ────────────────────────────────────────── */
+
+struct qi_face_engine
+{
+    std::mutex mu;
+    bool uses_gpu = false;
+    std::unique_ptr<FaceEngine> impl;
+};
+
+QI_API qi_face_engine_t* qi_face_create(const qi_face_config_t* config, char* err_buf, size_t err_buf_size)
+{
+    auto write_err = [&](const std::string& msg) {
+        if (err_buf && err_buf_size > 0)
+        {
+            std::snprintf(err_buf, err_buf_size, "%s", msg.c_str());
+        }
+    };
+
+    if (!config || !config->model_dir || !*config->model_dir)
+    {
+        write_err("qi_face_create: model_dir is required");
+        return nullptr;
+    }
+
+    const bool uses_gpu = config->gpu_id >= 0;
+    if (uses_gpu)
+        retain_gpu();
+
+    FaceEngineConfig cfg;
+    cfg.model_dir = config->model_dir;
+    cfg.gpu_id = config->gpu_id;
+    cfg.num_threads = config->num_threads;
+    cfg.keep_resident = config->keep_resident != 0;
+
+    auto eng = std::make_unique<qi_face_engine>();
+    eng->uses_gpu = uses_gpu;
+    eng->impl = std::make_unique<FaceEngine>(cfg);
+
+    std::string err;
+    if (!eng->impl->validate_files(err))
+    {
+        eng->impl.reset();
+        if (uses_gpu)
+            release_gpu();
+        write_err(err);
+        return nullptr;
+    }
+
+    return eng.release();
+}
+
+QI_API void qi_face_destroy(qi_face_engine_t* engine)
+{
+    if (!engine)
+        return;
+    const bool uses_gpu = engine->uses_gpu;
+    {
+        std::lock_guard<std::mutex> lock(engine->mu);
+        if (engine->impl)
+        {
+            engine->impl->unload();
+            engine->impl.reset();
+        }
+    }
+    delete engine;
+    if (uses_gpu)
+        release_gpu();
+}
+
+QI_API void qi_face_unload(qi_face_engine_t* engine)
+{
+    if (!engine)
+        return;
+    std::lock_guard<std::mutex> lock(engine->mu);
+    if (engine->impl)
+        engine->impl->unload();
+}
+
+QI_API int32_t qi_face_is_loaded(qi_face_engine_t* engine)
+{
+    if (!engine)
+        return 0;
+    std::lock_guard<std::mutex> lock(engine->mu);
+    return (engine->impl && engine->impl->is_loaded()) ? 1 : 0;
+}
+
+QI_API int32_t qi_face_detect(
+    qi_face_engine_t* engine,
+    const qi_face_request_t* request,
+    qi_face_result_t* out_result
+)
+{
+    if (!out_result)
+        return -1;
+    std::memset(out_result, 0, sizeof(*out_result));
+
+    auto fail = [&](int32_t code, const std::string& msg) -> int32_t {
+        out_result->status_code = code;
+        out_result->error_message = dup_cstr(msg);
+        return code;
+    };
+
+    if (!engine || !request)
+        return fail(-1, "qi_face_detect: invalid null engine or request");
+    if (!request->image_data || request->image_size == 0)
+        return fail(-2, "qi_face_detect: empty image_data");
+
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+    try
+    {
+#endif
+    std::lock_guard<std::mutex> lock(engine->mu);
+    if (!engine->impl)
+        return fail(-3, "qi_face_detect: engine not initialized");
+
+    FaceDetectRequest freq;
+    freq.image_data = request->image_data;
+    freq.image_size = request->image_size;
+    freq.score_threshold = request->score_threshold > 0.0f ? request->score_threshold : 0.5f;
+    freq.nms_threshold = request->nms_threshold > 0.0f ? request->nms_threshold : 0.4f;
+    freq.max_faces = request->max_faces > 0 ? request->max_faces : 16;
+    freq.extract_embeddings = request->extract_embeddings != 0;
+
+    FaceDetectOutput fout;
+    std::string err;
+    if (!engine->impl->detect_and_embed(freq, fout, err))
+        return fail(-4, err.empty() ? "face detection failed" : err);
+
+    const size_t nfaces = fout.faces.size();
+    qi_face_item_t* items = nullptr;
+    if (nfaces > 0)
+    {
+        items = static_cast<qi_face_item_t*>(std::calloc(nfaces, sizeof(qi_face_item_t)));
+        if (!items)
+            return fail(-5, "out of memory allocating face items");
+        for (size_t i = 0; i < nfaces; ++i)
+        {
+            const auto& src = fout.faces[i];
+            auto& dst = items[i];
+            dst.x1 = src.x1;
+            dst.y1 = src.y1;
+            dst.x2 = src.x2;
+            dst.y2 = src.y2;
+            dst.det_score = src.det_score;
+            dst.face_height_ratio = src.face_height_ratio;
+            std::memcpy(dst.landmarks, src.landmarks.data(), sizeof(dst.landmarks));
+            dst.vit_raw_norm = src.vit_raw_norm;
+            dst.cnn_raw_norm = src.cnn_raw_norm;
+
+            if (!src.vit_embedding.empty())
+            {
+                dst.vit_embedding = static_cast<float*>(std::malloc(src.vit_embedding.size() * sizeof(float)));
+                if (dst.vit_embedding)
+                {
+                    std::memcpy(dst.vit_embedding, src.vit_embedding.data(), src.vit_embedding.size() * sizeof(float));
+                    dst.vit_dim = static_cast<int32_t>(src.vit_embedding.size());
+                }
+            }
+            if (!src.cnn_embedding.empty())
+            {
+                dst.cnn_embedding = static_cast<float*>(std::malloc(src.cnn_embedding.size() * sizeof(float)));
+                if (dst.cnn_embedding)
+                {
+                    std::memcpy(dst.cnn_embedding, src.cnn_embedding.data(), src.cnn_embedding.size() * sizeof(float));
+                    dst.cnn_dim = static_cast<int32_t>(src.cnn_embedding.size());
+                }
+            }
+        }
+    }
+
+    out_result->status_code = 0;
+    out_result->pack_id = dup_cstr(fout.pack_id);
+    out_result->width = fout.width;
+    out_result->height = fout.height;
+    out_result->has_vit = fout.has_vit ? 1 : 0;
+    out_result->has_cnn = fout.has_cnn ? 1 : 0;
+    out_result->faces = items;
+    out_result->face_count = static_cast<int32_t>(nfaces);
+    out_result->timings.load_ms = fout.timings.load_ms;
+    out_result->timings.decode_ms = fout.timings.decode_ms;
+    out_result->timings.detect_ms = fout.timings.detect_ms;
+    out_result->timings.vit_ms = fout.timings.vit_ms;
+    out_result->timings.cnn_ms = fout.timings.cnn_ms;
+    out_result->timings.total_ms = fout.timings.total_ms;
+    return 0;
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+    }
+    catch (const std::exception& e)
+    {
+        return fail(-99, std::string("unhandled C++ exception: ") + e.what());
+    }
+    catch (...)
+    {
+        return fail(-99, "unhandled unknown C++ exception");
+    }
+#endif
+}
+
+QI_API void qi_face_result_free(qi_face_result_t* result)
+{
+    if (!result)
+        return;
+    if (result->error_message)
+    {
+        std::free(result->error_message);
+        result->error_message = nullptr;
+    }
+    if (result->pack_id)
+    {
+        std::free(result->pack_id);
+        result->pack_id = nullptr;
+    }
+    if (result->faces)
+    {
+        for (int32_t i = 0; i < result->face_count; ++i)
+        {
+            if (result->faces[i].vit_embedding)
+                std::free(result->faces[i].vit_embedding);
+            if (result->faces[i].cnn_embedding)
+                std::free(result->faces[i].cnn_embedding);
+        }
+        std::free(result->faces);
+        result->faces = nullptr;
+    }
+    result->face_count = 0;
 }
 
 } // extern "C"

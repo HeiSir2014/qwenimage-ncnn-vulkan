@@ -204,6 +204,80 @@ QI_API int32_t qi_cutout_run(
 );
 QI_API void qi_cutout_result_free(qi_cutout_result_t* result);
 
+/* ── Dual-Core Face Engine C ABI (SCRFD-10G + LVFace-B ViT + glintr100 CNN) ── */
+
+typedef struct qi_face_engine qi_face_engine_t;
+
+typedef struct qi_face_config
+{
+    const char* model_dir;     // Path to face pack dir (det_10g + lvface_b + glintr100)
+    int32_t gpu_id;            // -1 = CPU (recommended), >=0 = Vulkan GPU index, 233 = auto
+    int32_t num_threads;       // 0 = auto (8)
+    int32_t keep_resident;     // 1 = keep loaded nets resident across calls
+} qi_face_config_t;
+
+typedef struct qi_face_request
+{
+    const uint8_t* image_data; // Encoded JPEG/PNG/WebP bytes
+    size_t image_size;
+    float score_threshold;     // default 0.5
+    float nms_threshold;       // default 0.4
+    int32_t max_faces;         // default 16
+    int32_t extract_embeddings;// 1 = run ViT + CNN recognizers, 0 = detect + landmarks only
+} qi_face_request_t;
+
+typedef struct qi_face_item
+{
+    float x1;
+    float y1;
+    float x2;
+    float y2;
+    float det_score;
+    float face_height_ratio;
+    float landmarks[10];       // 5 keypoints [x0,y0,...,x4,y4] in original pixels
+    float* vit_embedding;      // L2-normalized 512-D (NULL if unavailable or skipped)
+    int32_t vit_dim;
+    float vit_raw_norm;
+    float* cnn_embedding;      // L2-normalized 512-D (NULL if unavailable or skipped)
+    int32_t cnn_dim;
+    float cnn_raw_norm;
+} qi_face_item_t;
+
+typedef struct qi_face_timings
+{
+    double load_ms;
+    double decode_ms;
+    double detect_ms;
+    double vit_ms;
+    double cnn_ms;
+    double total_ms;
+} qi_face_timings_t;
+
+typedef struct qi_face_result
+{
+    int32_t status_code;       // 0 = OK, non-zero = error
+    char* error_message;       // NULL on success
+    char* pack_id;
+    int32_t width;
+    int32_t height;
+    int32_t has_vit;
+    int32_t has_cnn;
+    qi_face_item_t* faces;
+    int32_t face_count;
+    qi_face_timings_t timings;
+} qi_face_result_t;
+
+QI_API qi_face_engine_t* qi_face_create(const qi_face_config_t* config, char* err_buf, size_t err_buf_size);
+QI_API void qi_face_destroy(qi_face_engine_t* engine);
+QI_API void qi_face_unload(qi_face_engine_t* engine);
+QI_API int32_t qi_face_is_loaded(qi_face_engine_t* engine);
+QI_API int32_t qi_face_detect(
+    qi_face_engine_t* engine,
+    const qi_face_request_t* request,
+    qi_face_result_t* out_result
+);
+QI_API void qi_face_result_free(qi_face_result_t* result);
+
 #ifdef __cplusplus
 }
 #endif
